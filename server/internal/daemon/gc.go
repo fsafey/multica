@@ -334,6 +334,10 @@ func (d *Daemon) applyGCAction(ctx context.Context, taskDir string, action gcAct
 			return 0
 		}
 		defer release()
+		if execenv.HasPreservedSerialPublishWorktree(taskDir) {
+			stats.skipped++
+			return 0
+		}
 		// Re-read provenance after taking the exclusion lock so a concurrent
 		// reset cannot change ownership between validation and mutation.
 		if _, err := d.gcTaskDirOwner(taskDir); err != nil {

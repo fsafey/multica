@@ -6665,6 +6665,12 @@ func loadDelegatedFailureRecoveryTarget(ctx context.Context, q *db.Queries, fail
 		(failed.TriggerEvidenceKind.Valid && failed.TriggerEvidenceKind.String == string(attribution.EvidenceDelegatedFailure)) {
 		return nil, nil
 	}
+	// A dirty serial publish-back checkout is held for operator inspection. A
+	// coordinator wake could repeat side effects or replace the preserved work
+	// before anyone reconciles the interrupted task's outcome.
+	if failed.FailureReason.Valid && failed.FailureReason.String == taskfailure.ReasonPublishBackWorktreePreserved.String() {
+		return nil, nil
+	}
 	hasRetry, err := q.HasRetryTaskForParent(ctx, failed.ID)
 	if err != nil {
 		return nil, fmt.Errorf("check retry child: %w", err)

@@ -1,14 +1,11 @@
 package execenv
 
 import (
-	"context"
 	"fmt"
-	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 )
 
@@ -281,55 +278,46 @@ func TestSerialPublishBack_OverlappingIgnoredSourceFileQuarantines(t *testing.T)
 	assertWorktreeRemoved(t, src, wt)
 }
 
-// A task that produced no commit has nothing to publish, so leftover dirt in the
-// disposable worktree must not be reported as a publish conflict. The dirt is
-// discarded with the worktree and can never reach the source either way; the
-// pre-VWO-511 refusal here made every run-only maintenance sweep unfailable-safe
-// only by accident, and any scratch at all turned a correct run into `blocked`.
-func TestSerialPublishBack_ZeroCommitStagingPublishesNothingAndSucceeds(t *testing.T) {
+func TestSerialPublishBack_ZeroCommitPreservesUncommittedFiles(t *testing.T) {
 	src := newSourceRepo(t)
 	base := git(t, src, "rev-parse", "HEAD")
 	wt, err := PrepareIsolatedLocalWorktree(src, isolatedWorkDir(t.TempDir()), "task-55555555", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(wt.WorkDir, "staged.txt"), []byte("staged\n"), 0o644); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"staged.txt", "unstaged.txt"} {
+		if err := os.WriteFile(filepath.Join(wt.WorkDir, name), []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	git(t, wt.WorkDir, "add", "staged.txt")
-
-	if err := wt.FinalizeSerialPublishBack(true, "claude", testLogger()); err != nil {
-		t.Fatalf("error = %v, want a zero-commit run to succeed without publishing", err)
+	if err := wt.FinalizeSerialPublishBack(true, "claude", testLogger()); !PublishBackWorktreePreserved(err) {
+		t.Fatalf("error = %v, want operator-visible preservation", err)
+	}
+	if got := git(t, wt.WorkDir, "show", ":staged.txt"); got != "staged.txt" {
+		t.Fatalf("preserved staged content = %q", got)
+	}
+	if got, err := os.ReadFile(filepath.Join(wt.WorkDir, "unstaged.txt")); err != nil || string(got) != "unstaged.txt" {
+		t.Fatalf("preserved unstaged content = %q, %v", got, err)
+	}
+	root := filepath.Dir(wt.WorkDir)
+	if !HasPreservedSerialPublishWorktree(root) || resetEnvRootContents(root) == nil {
+		t.Fatal("re-preparation could discard the preserved worktree")
 	}
 	if got := git(t, src, "rev-parse", "HEAD"); got != base {
 		t.Fatalf("source HEAD changed: %s != %s", got, base)
 	}
 	assertNoQuarantine(t, src, wt.TaskID)
-	assertWorktreeRemoved(t, src, wt)
 }
 
-// The literal VWO-511 shape: a run-only sweep cloned the canonical repository
-// into its own task worktree, leaving one untracked directory and no commit.
-func TestSerialPublishBack_ZeroCommitUntrackedNestedCheckoutSucceeds(t *testing.T) {
+func TestSerialPublishBack_ZeroCommitCleanSweepRemovesWorktree(t *testing.T) {
 	src := newSourceRepo(t)
-	base := git(t, src, "rev-parse", "HEAD")
 	wt, err := PrepareIsolatedLocalWorktree(src, isolatedWorkDir(t.TempDir()), "task-55555556", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	nested := filepath.Join(wt.WorkDir, "nested-checkout")
-	if err := os.MkdirAll(nested, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(nested, "sweep-scratch.txt"), []byte("scratch\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
 	if err := wt.FinalizeSerialPublishBack(true, "claude", testLogger()); err != nil {
-		t.Fatalf("error = %v, want a zero-commit sweep to succeed without publishing", err)
-	}
-	if got := git(t, src, "rev-parse", "HEAD"); got != base {
-		t.Fatalf("source HEAD changed: %s != %s", got, base)
+		t.Fatal(err)
 	}
 	assertNoQuarantine(t, src, wt.TaskID)
 	assertWorktreeRemoved(t, src, wt)
@@ -354,7 +342,7 @@ func TestSerialPublishBack_DirtyWorktreeAlongsideCommitRefusesAndNamesPaths(t *t
 	git(t, wt.WorkDir, "add", "leftover.txt")
 
 	err = wt.FinalizeSerialPublishBack(true, "claude", testLogger())
-	if err == nil || !strings.Contains(err.Error(), "staged or uncommitted") {
+	if !PublishBackWorktreePreserved(err) || !strings.Contains(err.Error(), "staged or uncommitted") {
 		t.Fatalf("error = %v, want dirty task refusal", err)
 	}
 	if !strings.Contains(err.Error(), "leftover.txt") {
@@ -364,7 +352,9 @@ func TestSerialPublishBack_DirtyWorktreeAlongsideCommitRefusesAndNamesPaths(t *t
 		t.Fatalf("source HEAD changed: %s != %s", got, base)
 	}
 	assertQuarantine(t, src, wt.TaskID, taskSHA)
-	assertWorktreeRemoved(t, src, wt)
+	if got := git(t, wt.WorkDir, "show", ":leftover.txt"); got != "leftover" {
+		t.Fatalf("preserved staged content = %q", got)
+	}
 	if note := wt.RecoveryNote(); !strings.Contains(note, QuarantineRefPrefix+wt.TaskID) {
 		t.Fatalf("recovery note = %q, want the quarantine ref that was actually created", note)
 	}
@@ -392,94 +382,37 @@ func TestSerialPublishBack_RecoveryNoteReportsReachableTipInsteadOfMissingRef(t 
 	}
 }
 
-// Succeeding a zero-commit run makes the daemon log the only surviving trace of
-// anything the task left behind, so the warning must actually reach a real
-// logger on the production path, and it must name the agent's own leftovers
-// without the daemon sidecars and the injected brief drowning them out.
-func TestSerialPublishBack_ZeroCommitLogsDiscardedAgentWorkOnly(t *testing.T) {
+func TestSerialPublishBack_InterruptedAfterSourceAdvancedPreservesOnlyUncommittedWork(t *testing.T) {
 	src := newSourceRepo(t)
-	env, err := Prepare(PrepareParams{
-		WorkspacesRoot: t.TempDir(),
-		WorkspaceID:    "ws-publish-discard-report",
-		TaskID:         "task-discard-report",
-		Provider:       "claude",
-		LocalWorkDir:   src,
-		Isolate:        true,
-		PublishBack:    true,
-		Task:           TaskContextForEnv{IssueID: "issue-discard-report"},
-	}, testLogger())
+	wt, err := PrepareIsolatedLocalWorktree(src, isolatedWorkDir(t.TempDir()), "task-interrupted", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wt := env.IsolatedWorktree
-	if _, err := InjectRuntimeConfig(wt.WorkDir, "claude", TaskContextForEnv{IssueID: "issue-discard-report"}); err != nil {
+	taskSHA := commitTaskFile(t, wt, "published.txt", "integrated\n")
+	git(t, src, "merge", "--ff-only", taskSHA)
+
+	scratch := filepath.Join(wt.WorkDir, ".run-tmp", "review.html")
+	if err := os.MkdirAll(filepath.Dir(scratch), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// What the agent itself left behind, uncommitted, in a run that never committed.
-	if err := os.WriteFile(filepath.Join(wt.WorkDir, "regenerated-artifact.yaml"), []byte("resolved\n"), 0o644); err != nil {
+	if err := os.WriteFile(scratch, []byte("review scratch"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-
-	var (
-		mu      sync.Mutex
-		records []slog.Record
-	)
-	logger := slog.New(capturingHandler{mu: &mu, records: &records})
-
-	if err := wt.FinalizeSerialPublishBack(true, "claude", logger); err != nil {
-		t.Fatalf("error = %v, want a zero-commit run to succeed", err)
+	err = wt.FinalizeSerialPublishBack(false, "claude", nil)
+	if !PublishBackWorktreePreserved(err) || !strings.Contains(err.Error(), ".run-tmp/review.html") {
+		t.Fatalf("error = %v, want refusal with preserved scratch", err)
 	}
-
-	var discard *slog.Record
-	for i := range records {
-		if strings.Contains(records[i].Message, "discarding uncommitted worktree changes") {
-			discard = &records[i]
-			break
-		}
+	if got, err := os.ReadFile(scratch); err != nil || string(got) != "review scratch" {
+		t.Fatalf("preserved scratch = %q, %v", got, err)
 	}
-	if discard == nil {
-		t.Fatalf("no discard warning reached the logger; records = %v", records)
+	if got := git(t, src, "rev-parse", "HEAD"); got != taskSHA {
+		t.Fatalf("source HEAD changed: %s != %s", got, taskSHA)
 	}
-	var entries string
-	discard.Attrs(func(a slog.Attr) bool {
-		if a.Key == "entries" {
-			entries = a.Value.String()
-		}
-		return true
-	})
-	if !strings.Contains(entries, "regenerated-artifact.yaml") {
-		t.Fatalf("entries = %q, want the agent's discarded artifact named", entries)
+	assertNoQuarantine(t, src, wt.TaskID)
+	if note := wt.RecoveryNote(); !strings.Contains(note, "already reachable from source HEAD") || !strings.Contains(note, wt.WorkDir) {
+		t.Fatalf("unexpected recovery note: %s", note)
 	}
-	// CLAUDE.md carries the injected brief and .agent_context/ is the sidecar
-	// tree. Cleanup runs before the report precisely so neither is reported as
-	// lost work; if either shows up the warning is noise on every clean sweep.
-	if strings.Contains(entries, "CLAUDE.md") || strings.Contains(entries, ".agent_context") {
-		t.Fatalf("entries = %q, want daemon-managed material excluded from the discard report", entries)
-	}
-	assertWorktreeRemoved(t, src, wt)
 }
-
-// capturingHandler records every slog record at or above Warn so a test can
-// assert on what an operator would actually see in the daemon log.
-type capturingHandler struct {
-	mu      *sync.Mutex
-	records *[]slog.Record
-}
-
-func (h capturingHandler) Enabled(_ context.Context, level slog.Level) bool {
-	return level >= slog.LevelWarn
-}
-
-func (h capturingHandler) Handle(_ context.Context, r slog.Record) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	*h.records = append(*h.records, r.Clone())
-	return nil
-}
-
-func (h capturingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
-
-func (h capturingHandler) WithGroup(string) slog.Handler { return h }
 
 func TestSummarizeDirtyEntriesCapsAndCounts(t *testing.T) {
 	var entries []string
@@ -509,13 +442,15 @@ func TestSerialPublishBack_CommittedDaemonSidecarsQuarantine(t *testing.T) {
 		Provider:       "claude",
 		LocalWorkDir:   src,
 		Isolate:        true,
-		Task:           TaskContextForEnv{IssueID: "issue-sidecar"},
+		Task: TaskContextForEnv{IssueID: "issue-sidecar", AgentSkills: []SkillContextForEnv{
+			{Name: "Fixture", Content: "Daemon managed fixture."},
+		}},
 	}, testLogger())
 	if err != nil {
 		t.Fatal(err)
 	}
 	wt := env.IsolatedWorktree
-	if _, err := InjectRuntimeConfig(wt.WorkDir, "claude", TaskContextForEnv{IssueID: "issue-sidecar"}); err != nil {
+	if _, err := env.InjectTaskRuntimeConfig("claude", TaskContextForEnv{IssueID: "issue-sidecar"}); err != nil {
 		t.Fatal(err)
 	}
 	git(t, wt.WorkDir, "add", "-A")
@@ -546,17 +481,19 @@ func TestSerialPublishBack_CommittedFileUnderManagedSidecarDirectoryQuarantines(
 		LocalWorkDir:   src,
 		Isolate:        true,
 		PublishBack:    true,
-		Task:           TaskContextForEnv{IssueID: "issue-sidecar-child"},
+		Task: TaskContextForEnv{IssueID: "issue-sidecar-child", AgentSkills: []SkillContextForEnv{
+			{Name: "Fixture", Content: "Daemon managed fixture."},
+		}},
 	}, testLogger())
 	if err != nil {
 		t.Fatal(err)
 	}
 	wt := env.IsolatedWorktree
-	path := filepath.Join(wt.WorkDir, ".agent_context", "agent-note.md")
+	path := filepath.Join(wt.WorkDir, ".claude", "skills", "fixture", "agent-note.md")
 	if err := os.WriteFile(path, []byte("agent-owned residue\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	git(t, wt.WorkDir, "add", ".agent_context/agent-note.md")
+	git(t, wt.WorkDir, "add", ".claude/skills/fixture/agent-note.md")
 	git(t, wt.WorkDir, "commit", "-qm", "incorrectly commit inside sidecar directory")
 	taskSHA := git(t, wt.WorkDir, "rev-parse", "HEAD")
 
@@ -584,19 +521,21 @@ func TestSerialPublishBack_CommittedInjectedRuntimeBriefQuarantines(t *testing.T
 		t.Fatal(err)
 	}
 	wt := env.IsolatedWorktree
-	if _, err := InjectRuntimeConfig(wt.WorkDir, "claude", TaskContextForEnv{IssueID: "issue-runtime-brief"}); err != nil {
+	if _, err := env.InjectTaskRuntimeConfig("codex", TaskContextForEnv{IssueID: "issue-runtime-brief"}); err != nil {
 		t.Fatal(err)
 	}
-	git(t, wt.WorkDir, "add", "CLAUDE.md")
+	git(t, wt.WorkDir, "add", "AGENTS.md")
 	git(t, wt.WorkDir, "commit", "-qm", "incorrectly commit runtime brief")
 	taskSHA := git(t, wt.WorkDir, "rev-parse", "HEAD")
 
-	err = wt.FinalizeSerialPublishBack(true, "claude", nil)
+	err = wt.FinalizeSerialPublishBack(true, "codex", nil)
 	if err == nil || !strings.Contains(err.Error(), "staged or uncommitted changes after sidecar cleanup") {
 		t.Fatalf("error = %v, want committed runtime brief refusal", err)
 	}
 	assertQuarantine(t, src, wt.TaskID, taskSHA)
-	assertWorktreeRemoved(t, src, wt)
+	if !PublishBackWorktreePreserved(err) {
+		t.Fatalf("unsafe runtime commit was not held for inspection: %v", err)
+	}
 }
 
 func TestSerialPublishBack_LegitimateRuntimeFileEditPublishesAfterBriefRemoval(t *testing.T) {
@@ -615,10 +554,7 @@ func TestSerialPublishBack_LegitimateRuntimeFileEditPublishesAfterBriefRemoval(t
 		t.Fatal(err)
 	}
 	wt := env.IsolatedWorktree
-	if _, err := InjectRuntimeConfig(wt.WorkDir, "claude", TaskContextForEnv{IssueID: "issue-runtime-edit"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := CleanupRuntimeConfig(wt.WorkDir, "claude"); err != nil {
+	if _, err := env.InjectTaskRuntimeConfig("claude", TaskContextForEnv{IssueID: "issue-runtime-edit"}); err != nil {
 		t.Fatal(err)
 	}
 	const content = "# Repository instructions\n\nKeep this file.\n"
@@ -643,6 +579,12 @@ func TestSerialPublishBack_LegitimateRuntimeFileEditPublishesAfterBriefRemoval(t
 
 func TestSerialPublishBack_NormalDaemonSidecarsAreRemovedBeforePublish(t *testing.T) {
 	src := newSourceRepo(t)
+	const repositoryInstructions = "Tracked publication instructions without a trailing newline"
+	if err := os.WriteFile(filepath.Join(src, "CLAUDE.md"), []byte(repositoryInstructions), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, src, "add", "CLAUDE.md")
+	git(t, src, "commit", "-qm", "tracked publication instructions")
 	env, err := Prepare(PrepareParams{
 		WorkspacesRoot: t.TempDir(),
 		WorkspaceID:    "ws-publish-clean-sidecar",
@@ -656,8 +598,20 @@ func TestSerialPublishBack_NormalDaemonSidecarsAreRemovedBeforePublish(t *testin
 		t.Fatal(err)
 	}
 	wt := env.IsolatedWorktree
-	if _, err := InjectRuntimeConfig(wt.WorkDir, "claude", TaskContextForEnv{IssueID: "issue-clean-sidecar"}); err != nil {
+	if _, err := env.InjectTaskRuntimeConfig("claude", TaskContextForEnv{
+		IssueID: "issue-clean-sidecar", AgentInstructions: "publication runtime canary",
+	}); err != nil {
 		t.Fatal(err)
+	}
+	parentBrief := filepath.Join(env.RootDir, "CLAUDE.md")
+	if brief, err := os.ReadFile(parentBrief); err != nil || !strings.Contains(string(brief), "publication runtime canary") {
+		t.Fatalf("parent runtime brief missing agent instructions: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(wt.WorkDir, "CLAUDE.md")); err != nil || string(data) != repositoryInstructions {
+		t.Fatalf("tracked Claude instructions = %q, %v", data, err)
+	}
+	if status := git(t, wt.WorkDir, "status", "--porcelain", "--", "CLAUDE.md"); status != "" {
+		t.Fatalf("tracked Claude instructions are dirty: %s", status)
 	}
 	taskSHA := commitTaskFile(t, wt, "work.txt", "durable work\n")
 
@@ -669,6 +623,9 @@ func TestSerialPublishBack_NormalDaemonSidecarsAreRemovedBeforePublish(t *testin
 	}
 	if _, err := os.Stat(filepath.Join(src, ".agent_context")); !os.IsNotExist(err) {
 		t.Fatalf("daemon sidecar leaked into source: %v", err)
+	}
+	if _, err := os.Stat(parentBrief); !os.IsNotExist(err) {
+		t.Fatalf("out-of-tree runtime brief survived finalization: %v", err)
 	}
 	assertWorktreeRemoved(t, src, wt)
 }

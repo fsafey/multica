@@ -1718,6 +1718,9 @@ func ReadEnvRootOwner(envRoot string) (*EnvRootOwner, error) {
 // directory instead would drop both the claim and the lock for as long as the
 // recreate takes, which is exactly the window claimEnvRoot exists to close.
 func resetEnvRootContents(envRoot string) error {
+	if HasPreservedSerialPublishWorktree(envRoot) {
+		return fmt.Errorf("execenv: inspect the preserved publish-back worktree at %s before reusing this task directory", envRoot)
+	}
 	entries, err := os.ReadDir(envRoot)
 	if err != nil {
 		return err

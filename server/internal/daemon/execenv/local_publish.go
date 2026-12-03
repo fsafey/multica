@@ -47,6 +47,18 @@ func PublishBackApplied(err error) bool {
 	return errors.As(err, &applied)
 }
 
+type publishWorktreePreservedError struct{ cause error }
+
+func (e *publishWorktreePreservedError) Error() string { return e.cause.Error() }
+func (e *publishWorktreePreservedError) Unwrap() error { return e.cause }
+
+// PublishBackWorktreePreserved reports a local integrity problem that requires
+// inspection of the preserved worktree before another attempt.
+func PublishBackWorktreePreserved(err error) bool {
+	var preserved *publishWorktreePreservedError
+	return errors.As(err, &preserved)
+}
+
 // FinalizeSerialPublishBack completes the lifecycle of an isolated
 // local_directory worktree that opted into publish_back=serial_ff.
 //
@@ -60,9 +72,9 @@ func PublishBackApplied(err error) bool {
 // Every non-publish disposition and every publish conflict first records a task
 // tip that differs from BaseCommit at refs/multica/quarantine/<task-id>.
 // BaseCommit-only runs need no recovery ref because their tip remains reachable
-// from the source history. Cleanup occurs only after the needed ref exists (or
-// after a successful publish). If quarantine creation fails, the worktree and
-// branch remain intact for manual recovery.
+// from the source history. Dirty or uninspectable worktrees remain available
+// with their index and uncommitted files. A clean worktree is removed only
+// after the needed quarantine ref exists or after a successful publish.
 func (w *IsolatedLocalWorktree) FinalizeSerialPublishBack(publish bool, provider string, logger *slog.Logger) error {
 	if w == nil {
 		return nil
@@ -77,39 +89,35 @@ func (w *IsolatedLocalWorktree) FinalizeSerialPublishBack(publish bool, provider
 
 	taskSHA, err := gitOutput(w.WorkDir, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
-		// There is no verified commit to quarantine. Preserve the entire worktree
-		// and branch instead of destroying the only remaining recovery surface.
-		return fmt.Errorf("execenv: publish_back resolve task commit: %w", err)
+		return w.preserveSerialPublishWorktreeLocked("", fmt.Errorf("execenv: publish_back resolve task commit: %w", err), logger)
 	}
 
+	var taskPaths map[string]struct{}
+	var validationErr error
+	if publish && taskSHA != w.BaseCommit {
+		taskPaths, validationErr = w.serialPublishPaths(taskSHA)
+	}
+	if err := w.checkSerialPublishWorktree(provider); err != nil {
+		return w.preserveSerialPublishWorktreeLocked(taskSHA, errors.Join(validationErr, err), logger)
+	}
 	if !publish {
-		if err := w.quarantineAndRemoveLocked(taskSHA, logger); err != nil {
-			return err
-		}
-		return nil
+		return w.quarantineAndRemoveLocked(taskSHA, logger)
 	}
 
-	// A run that produced no commit has nothing to publish. The exact
-	// fast-forward would be a no-op, and the publish preconditions below have
-	// nothing left to protect: the committed diff is empty, so no daemon-managed
-	// material can have been committed, and uncommitted or untracked content is
-	// discarded by removeLocked's `git worktree remove --force` and can never
-	// reach the source. Running the clean-tree gate here refused a publication
-	// that was already a no-op and demoted a correct run to a publish conflict,
-	// which a run-only maintenance sweep, specified to make no commit, could
-	// never escape (VWO-511). Name whatever the disposable worktree is about to
-	// drop so lost work stays visible, then succeed.
+	// A clean maintenance sweep with no new commit has nothing to publish.
 	if taskSHA == w.BaseCommit {
-		w.reportDiscardedWorkLocked(provider, logger)
 		w.removeLocked(logger)
 		return nil
 	}
 
-	if err := w.publishSerialFastForwardLocked(taskSHA, provider); err != nil {
+	if validationErr == nil {
+		validationErr = w.publishSerialFastForwardLocked(taskSHA, taskPaths)
+	}
+	if validationErr != nil {
 		if quarantineErr := w.quarantineAndRemoveLocked(taskSHA, logger); quarantineErr != nil {
-			return fmt.Errorf("%w; additionally failed to quarantine task commit: %v", err, quarantineErr)
+			return w.preserveSerialPublishWorktreeLocked(taskSHA, errors.Join(validationErr, quarantineErr), logger)
 		}
-		return err
+		return validationErr
 	}
 
 	w.removeLocked(logger)
@@ -170,7 +178,7 @@ func (w *IsolatedLocalWorktree) BuildWorkflowBundle(provider, outputDir string, 
 	}
 	sort.Strings(changedPaths)
 
-	if err := CleanupRuntimeConfig(w.WorkDir, provider); err != nil {
+	if err := w.cleanupTaskRuntimeConfig(provider); err != nil {
 		return WorkflowBundleArtifact{}, fmt.Errorf("execenv: workflow bundle cleanup runtime config: %w", err)
 	}
 	if err := CleanupSidecars(filepath.Dir(w.WorkDir)); err != nil {
@@ -305,26 +313,26 @@ func (w *IsolatedLocalWorktree) FinalizeWorkflowBundle(submitted bool, logger *s
 	return w.quarantineAndRemoveLocked(taskSHA, logger)
 }
 
-func (w *IsolatedLocalWorktree) publishSerialFastForwardLocked(taskSHA, provider string) error {
+func (w *IsolatedLocalWorktree) serialPublishPaths(taskSHA string) (map[string]struct{}, error) {
 	ancestor, err := gitSuccess(w.WorkDir, "merge-base", "--is-ancestor", w.BaseCommit, taskSHA)
 	if err != nil {
-		return fmt.Errorf("execenv: publish_back verify task ancestry: %w", err)
+		return nil, fmt.Errorf("execenv: publish_back verify task ancestry: %w", err)
 	}
 	if !ancestor {
-		return fmt.Errorf("execenv: publish_back task commit %s is not a descendant of base %s", taskSHA, w.BaseCommit)
+		return nil, fmt.Errorf("execenv: publish_back task commit %s is not a descendant of base %s", taskSHA, w.BaseCommit)
 	}
 	taskPaths, err := nulPathSet(w.SourceRepo, "diff", "--name-only", "--no-renames", "-z", w.BaseCommit, taskSHA, "--")
 	if err != nil {
-		return fmt.Errorf("execenv: publish_back list task paths: %w", err)
+		return nil, fmt.Errorf("execenv: publish_back list task paths: %w", err)
 	}
 	if taskPath, managedPath, overlap := firstPathOverlap(taskPaths, w.managedPaths); overlap {
-		return fmt.Errorf("execenv: publish_back refused because committed task path %q is daemon-managed runtime material %q", taskPath, managedPath)
+		return nil, fmt.Errorf("execenv: publish_back refused because committed task path %q is daemon-managed runtime material %q", taskPath, managedPath)
 	}
+	return taskPaths, nil
+}
 
-	// Remove only daemon-owned runtime material before judging the task tree.
-	// If the agent committed any of those files, cleanup makes the worktree
-	// dirty relative to taskSHA and the clean-tree gate below rejects publish.
-	if err := CleanupRuntimeConfig(w.WorkDir, provider); err != nil {
+func (w *IsolatedLocalWorktree) checkSerialPublishWorktree(provider string) error {
+	if err := w.cleanupTaskRuntimeConfig(provider); err != nil {
 		return fmt.Errorf("execenv: publish_back cleanup runtime config: %w", err)
 	}
 	if err := CleanupSidecars(filepath.Dir(w.WorkDir)); err != nil {
@@ -340,7 +348,10 @@ func (w *IsolatedLocalWorktree) publishSerialFastForwardLocked(taskSHA, provider
 			summarizeDirtyEntries(dirty),
 		)
 	}
+	return nil
+}
 
+func (w *IsolatedLocalWorktree) publishSerialFastForwardLocked(taskSHA string, taskPaths map[string]struct{}) error {
 	sourceHEAD, err := gitOutput(w.SourceRepo, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
 		return fmt.Errorf("execenv: publish_back resolve source HEAD: %w", err)
@@ -445,41 +456,46 @@ func summarizeDirtyEntries(entries []string) string {
 	)
 }
 
-// reportDiscardedWorkLocked logs whatever the disposable worktree is about to
-// throw away when the task produced no commit. It runs the same daemon-material
-// cleanup the publish path uses first, so the report names only what the agent
-// itself left behind and never the injected runtime brief or the sidecar tree.
-// Otherwise every clean zero-commit sweep would log a phantom loss.
-//
-// Every step is diagnostic. The caller's disposition does not depend on it, so
-// failures are logged and swallowed rather than returned: a broken status read
-// must not turn a successful no-publication run back into a failure.
-func (w *IsolatedLocalWorktree) reportDiscardedWorkLocked(provider string, logger *slog.Logger) {
-	log := orDiscardLogger(logger)
-	if err := CleanupRuntimeConfig(w.WorkDir, provider); err != nil {
-		log.Warn("execenv: cleanup runtime config before discard report failed", "task_id", w.TaskID, "error", err)
+const serialPublishPreservationFile = ".serial-publish-worktree-preserved"
+
+// HasPreservedSerialPublishWorktree protects a held worktree from GC and
+// from a repeated preparation of the same task.
+func HasPreservedSerialPublishWorktree(root string) bool {
+	_, markerErr := os.Lstat(filepath.Join(root, serialPublishPreservationFile))
+	if errors.Is(markerErr, fs.ErrNotExist) {
+		return false
 	}
-	if err := CleanupSidecars(filepath.Dir(w.WorkDir)); err != nil {
-		log.Warn("execenv: cleanup sidecars before discard report failed", "task_id", w.TaskID, "error", err)
+	_, worktreeErr := os.Lstat(filepath.Join(root, "workdir"))
+	return !errors.Is(worktreeErr, fs.ErrNotExist)
+}
+
+func (w *IsolatedLocalWorktree) preserveSerialPublishWorktreeLocked(taskSHA string, cause error, logger *slog.Logger) error {
+	marker := filepath.Join(filepath.Dir(w.WorkDir), serialPublishPreservationFile)
+	file, markerErr := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if markerErr == nil {
+		markerErr = file.Close()
 	}
-	dirty, err := worktreeDirtyEntries(w.WorkDir)
-	if err != nil {
-		log.Warn("execenv: inspect task worktree for discard report failed", "task_id", w.TaskID, "error", err)
-		return
+	if markerErr != nil && !errors.Is(markerErr, fs.ErrExist) {
+		cause = errors.Join(cause, fmt.Errorf("could not protect the task worktree from garbage collection: %w", markerErr))
 	}
-	if len(dirty) == 0 {
-		return
+	if taskSHA != "" {
+		if err := w.quarantineLocked(taskSHA, logger); err != nil {
+			cause = errors.Join(cause, err)
+		}
 	}
-	log.Warn(
-		"execenv: task produced no commit; discarding uncommitted worktree changes",
-		"task_id", w.TaskID,
-		"base_commit", w.BaseCommit,
-		"entry_count", len(dirty),
-		"entries", summarizeDirtyEntries(dirty),
-	)
+	w.recoveryNote = strings.TrimSpace(fmt.Sprintf("%s Task checkout and index preserved at %s. Inspect before retrying.", w.recoveryNote, w.WorkDir))
+	return &publishWorktreePreservedError{cause: cause}
 }
 
 func (w *IsolatedLocalWorktree) quarantineAndRemoveLocked(taskSHA string, logger *slog.Logger) error {
+	if err := w.quarantineLocked(taskSHA, logger); err != nil {
+		return err
+	}
+	w.removeLocked(logger)
+	return nil
+}
+
+func (w *IsolatedLocalWorktree) quarantineLocked(taskSHA string, logger *slog.Logger) error {
 	reachable, err := gitSuccess(w.SourceRepo, "merge-base", "--is-ancestor", taskSHA, "HEAD")
 	if err != nil {
 		return fmt.Errorf("execenv: inspect task commit reachability before quarantine: %w", err)
@@ -492,7 +508,6 @@ func (w *IsolatedLocalWorktree) quarantineAndRemoveLocked(taskSHA string, logger
 			"No quarantine ref was needed: task commit %s is already reachable from source HEAD.",
 			taskSHA,
 		)
-		w.removeLocked(logger)
 		return nil
 	}
 	ref := QuarantineRefPrefix + w.TaskID
@@ -508,7 +523,6 @@ func (w *IsolatedLocalWorktree) quarantineAndRemoveLocked(taskSHA string, logger
 		logger.Info("execenv: quarantined isolated local worktree commit", "task_id", w.TaskID, "commit", taskSHA, "ref", ref)
 	}
 	w.recoveryNote = fmt.Sprintf("Recovery ref: %s (task commit %s).", ref, taskSHA)
-	w.removeLocked(logger)
 	return nil
 }
 
