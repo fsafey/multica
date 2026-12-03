@@ -72,11 +72,15 @@ func TestHandleTask_SerialPublishBackFinalizesBeforeTerminalReportAndMutexReleas
 		wantPublished         bool
 		wantEndpoint          string
 		wantUnconfirmedStatus bool
+		dirty                 bool
+		interrupted           bool
 	}{
 		{name: "completed publishes", resultStatus: "completed", serverStatus: "running", wantPublished: true, wantEndpoint: "/complete"},
 		{name: "poisoned or blocked quarantines", resultStatus: "blocked", serverStatus: "running", wantPublished: false, wantEndpoint: "/fail"},
 		{name: "unconfirmed final status quarantines", resultStatus: "completed", serverStatus: "dispatched", wantPublished: false, wantEndpoint: "/fail", wantUnconfirmedStatus: true},
 		{name: "failed final status read quarantines", resultStatus: "completed", serverStatusHTTP: http.StatusServiceUnavailable, wantPublished: false, wantEndpoint: "/fail", wantUnconfirmedStatus: true},
+		{name: "dirty checkout needs inspection", resultStatus: "completed", serverStatus: "running", wantEndpoint: "/fail", dirty: true},
+		{name: "interrupted checkout still needs inspection", resultStatus: "failed", serverStatus: "running", wantEndpoint: "/fail", dirty: true, interrupted: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := newLifecycleSourceRepo(t)
@@ -96,6 +100,12 @@ func TestHandleTask_SerialPublishBackFinalizesBeforeTerminalReportAndMutexReleas
 			lifecycleGit(t, wt.WorkDir, "add", "task.txt")
 			lifecycleGit(t, wt.WorkDir, "commit", "-qm", "task")
 			taskSHA := lifecycleGit(t, wt.WorkDir, "rev-parse", "HEAD")
+			scratch := filepath.Join(wt.WorkDir, "uncommitted.txt")
+			if tc.dirty {
+				if err := os.WriteFile(scratch, []byte("preserve me"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
 
 			var terminalCalls atomic.Int64
 			var finalizedBeforeReport atomic.Bool
@@ -115,7 +125,9 @@ func TestHandleTask_SerialPublishBackFinalizesBeforeTerminalReportAndMutexReleas
 					terminalCalls.Add(1)
 					body, _ := io.ReadAll(r.Body)
 					terminalBody.Store(string(body))
-					if !strings.Contains(lifecycleGit(t, src, "worktree", "list", "--porcelain"), wt.WorkDir) {
+					listed := strings.Contains(lifecycleGit(t, src, "worktree", "list", "--porcelain"), wt.WorkDir)
+					held := execenv.HasPreservedSerialPublishWorktree(filepath.Dir(wt.WorkDir))
+					if listed == tc.dirty && held == tc.dirty {
 						finalizedBeforeReport.Store(true)
 					}
 					if holder := d.localPathLocks.Holder(realSrc); holder == taskID {
@@ -140,12 +152,16 @@ func TestHandleTask_SerialPublishBackFinalizesBeforeTerminalReportAndMutexReleas
 				cancelPollInterval: time.Hour,
 			}
 			d.runner = taskRunnerFunc(func(_ context.Context, _ Task, _ string, _ int, _ *slog.Logger) (TaskResult, error) {
-				return TaskResult{
+				result := TaskResult{
 					Status:              tc.resultStatus,
 					Comment:             tc.resultStatus,
 					PublishBackWorktree: wt,
 					PublishBackProvider: "claude",
-				}, nil
+				}
+				if tc.interrupted {
+					return result, fmt.Errorf("injected interruption after commit")
+				}
+				return result, nil
 			})
 			raw, err := json.Marshal(localDirectoryRef{
 				LocalPath:   src,
@@ -185,6 +201,15 @@ func TestHandleTask_SerialPublishBackFinalizesBeforeTerminalReportAndMutexReleas
 				body, _ := terminalBody.Load().(string)
 				if !strings.Contains(body, "local_directory_publish_status_unconfirmed") || !strings.Contains(body, "refs/multica/quarantine/"+taskID) {
 					t.Fatalf("terminal report missing unconfirmed-status recovery detail: %s", body)
+				}
+			}
+			if tc.dirty {
+				body, _ := terminalBody.Load().(string)
+				if !strings.Contains(body, "local_directory_publish_worktree_preserved") || !strings.Contains(body, "uncommitted.txt") {
+					t.Fatalf("terminal report missing preserved worktree and cause: %s", body)
+				}
+				if got, err := os.ReadFile(scratch); err != nil || string(got) != "preserve me" {
+					t.Fatalf("preserved bytes = %q, %v", got, err)
 				}
 			}
 			if tc.wantPublished {

@@ -16,7 +16,33 @@ import (
 	dbfx "github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/taskfailure"
 )
+
+func TestDelegatedPublishBackWithPreservedWorktreeRequiresOperator(t *testing.T) {
+	ctx := context.Background()
+	f, svc := seedDelegatedFailureFixture(t)
+	taskID := f.insertWorkerTask(t, "running", "comment", 1, 2)
+	const preservedPath = "/fixture/workdir"
+	reason := taskfailure.ReasonPublishBackWorktreePreserved.String()
+	task, err := svc.FailTask(ctx, taskID, "inspect the preserved checkout", "", preservedPath, "", reason, false, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.Status != "failed" || task.FailureReason.String != reason || task.WorkDir.String != preservedPath {
+		t.Fatalf("terminal status, reason, workdir = %q, %q, %q", task.Status, task.FailureReason.String, task.WorkDir.String)
+	}
+	if _, err := svc.Queries.GetDelegatedFailureRecoveryComment(ctx, db.GetDelegatedFailureRecoveryCommentParams{
+		IssueID:      util.MustParseUUID(f.issueID),
+		WorkspaceID:  util.MustParseUUID(f.workspaceID),
+		SourceTaskID: taskID,
+	}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("expected no delegated recovery comment, got %v", err)
+	}
+	if result, err := svc.RecoverPendingDelegatedFailures(ctx, 10); err != nil || result != (DelegatedFailureRecoverySweepResult{}) {
+		t.Fatalf("sweep=%+v, error=%v, want no replacement task", result, err)
+	}
+}
 
 func TestPendingDelegatedFailureSweepDoesNotStarveOtherWorkspaces(t *testing.T) {
 	ctx := context.Background()

@@ -6042,6 +6042,12 @@ func (d *Daemon) handleTask(ctx context.Context, task Task, slot int) {
 		}
 		finalizeErr := worktree.FinalizeSerialPublishBack(publish, result.PublishBackProvider, taskLog)
 		result.PublishBackWorktree = nil
+		if execenv.PublishBackWorktreePreserved(finalizeErr) {
+			result.WorkDir = worktree.WorkDir
+			if result.FailureReason != taskfailure.ReasonProcessCleanupUnconfirmed.String() {
+				result.FailureReason = taskfailure.ReasonPublishBackWorktreePreserved.String()
+			}
+		}
 		return worktree.RecoveryNote(), finalizeErr
 	}
 	finalizeWorkflowBundle := func(submitted bool) error {
@@ -6084,8 +6090,11 @@ func (d *Daemon) handleTask(ctx context.Context, task Task, slot int) {
 	case <-cancelledByPoll:
 		taskLog.Info("task cancelled during execution, discarding result",
 			"branch_name", result.BranchName, "error", err)
-		if _, finalizeErr := finalizePublishBack(false); finalizeErr != nil {
+		if note, finalizeErr := finalizePublishBack(false); finalizeErr != nil {
 			taskLog.Error("local_directory publish-back quarantine failed", "error", finalizeErr)
+			if execenv.PublishBackWorktreePreserved(finalizeErr) {
+				err = errors.Join(err, &worktreePreservedError{err: fmt.Errorf("%s %w", note, finalizeErr)})
+			}
 		}
 		if finalizeErr := finalizeWorkflowBundle(false); finalizeErr != nil {
 			taskLog.Error("workflow bundle quarantine failed", "error", finalizeErr)
@@ -6113,8 +6122,13 @@ func (d *Daemon) handleTask(ctx context.Context, task Task, slot int) {
 
 	if err != nil {
 		taskLog.Error("task failed", "error", err)
-		if _, finalizeErr := finalizePublishBack(false); finalizeErr != nil {
+		failureReason := taskRunFailureReason(err)
+		if note, finalizeErr := finalizePublishBack(false); finalizeErr != nil {
 			taskLog.Error("local_directory publish-back quarantine failed", "error", finalizeErr)
+			if execenv.PublishBackWorktreePreserved(finalizeErr) {
+				err = errors.Join(err, fmt.Errorf("%s %w", note, finalizeErr))
+				failureReason = taskfailure.ReasonPublishBackWorktreePreserved.String()
+			}
 		}
 		if finalizeErr := finalizeWorkflowBundle(false); finalizeErr != nil {
 			taskLog.Error("workflow bundle quarantine failed", "error", finalizeErr)
@@ -6133,7 +6147,7 @@ func (d *Daemon) handleTask(ctx context.Context, task Task, slot int) {
 			branchName:            result.BranchName,
 			workDir:               result.WorkDir,
 			durableWorkDir:        result.DurableWorkDir,
-			failureReason:         taskRunFailureReason(err),
+			failureReason:         failureReason,
 			transcriptExpectation: transcriptExpectation(result),
 			retiredSessionID:      result.RetiredSessionID,
 		}); failErr != nil {
@@ -6153,8 +6167,12 @@ func (d *Daemon) handleTask(ctx context.Context, task Task, slot int) {
 	if shouldInterruptAgent(finalStatus, finalStatusErr) {
 		taskLog.Info("task cancelled during execution, discarding result",
 			"status", finalStatus, "error", finalStatusErr, "branch_name", result.BranchName)
-		if _, finalizeErr := finalizePublishBack(false); finalizeErr != nil {
+		var preserveErr error
+		if note, finalizeErr := finalizePublishBack(false); finalizeErr != nil {
 			taskLog.Error("local_directory publish-back quarantine failed", "error", finalizeErr)
+			if execenv.PublishBackWorktreePreserved(finalizeErr) {
+				preserveErr = &worktreePreservedError{err: fmt.Errorf("%s %w", note, finalizeErr)}
+			}
 		}
 		if finalizeErr := finalizeWorkflowBundle(false); finalizeErr != nil {
 			taskLog.Error("workflow bundle quarantine failed", "error", finalizeErr)
@@ -6168,7 +6186,7 @@ func (d *Daemon) handleTask(ctx context.Context, task Task, slot int) {
 		// completed/failed rows the complete/fail callback is the
 		// authoritative channel and a stale run's late ack must not touch
 		// them.
-		if ackErr := d.client.AckTaskCancelled(finalCtx, task.ID, taskCancelAcknowledgement(result, nil, provider)); ackErr != nil {
+		if ackErr := d.client.AckTaskCancelled(finalCtx, task.ID, taskCancelAcknowledgement(result, preserveErr, provider)); ackErr != nil {
 			taskLog.Warn("cancel ack failed; server sweeper will finalize", "error", ackErr)
 		}
 		return
@@ -6186,7 +6204,9 @@ func (d *Daemon) handleTask(ctx context.Context, task Task, slot int) {
 			note += " Finalizer error: " + finalizeErr.Error()
 		}
 		result.Status = "blocked"
-		result.FailureReason = "local_directory_publish_status_unconfirmed"
+		if !execenv.PublishBackWorktreePreserved(finalizeErr) {
+			result.FailureReason = "local_directory_publish_status_unconfirmed"
+		}
 		result.Comment = appendTaskResultComment(result.Comment, note)
 	}
 	if result.WorkflowBundleWorktree != nil && result.Status == "completed" && (finalStatusErr != nil || finalStatus != "running") {
@@ -6211,7 +6231,14 @@ func (d *Daemon) handleTask(ctx context.Context, task Task, slot int) {
 		recoveryNote, finalizeErr := finalizePublishBack(publish)
 		if finalizeErr != nil {
 			taskLog.Error("local_directory publish-back finalization failed", "publish_requested", publish, "error", finalizeErr)
-			if publish {
+			if execenv.PublishBackWorktreePreserved(finalizeErr) {
+				result.Status = "blocked"
+				result.Comment = appendTaskResultComment(result.Comment, fmt.Sprintf(
+					"Publish-back stopped for operator inspection. %s Finalizer error: %v",
+					recoveryNote,
+					finalizeErr,
+				))
+			} else if publish {
 				result.Status = "blocked"
 				if execenv.PublishBackApplied(finalizeErr) {
 					result.FailureReason = "local_directory_publish_postcondition"
@@ -9209,8 +9236,11 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 
 	// Build the runtime brief and inject it into the provider-specific
 	// instruction file when supported.
-	runtimeBrief, err := execenv.InjectRuntimeConfig(env.WorkDir, provider, taskCtx)
+	runtimeBrief, err := env.InjectTaskRuntimeConfig(provider, taskCtx)
 	if err != nil {
+		if env.IsolatedWorktree != nil && provider == "claude" {
+			return TaskResult{}, asEnvironmentSetupFailure(fmt.Errorf("prepare isolated Claude runtime brief: %w", err))
+		}
 		d.logger.Warn("execenv: inject runtime config failed (non-fatal)", "error", err)
 	}
 	// An exempt turn runs in the user's directory without having queued for it,
@@ -9402,7 +9432,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	}()
 	retiredSessionID = gateOpenCodeResumeToSaneClock(ctx, &task, &taskCtx, provider, backendConfig, env.WorkDir, effectiveMcpConfig, taskLog)
 	if retiredSessionID != "" {
-		if freshBrief, briefErr := execenv.InjectRuntimeConfig(env.WorkDir, provider, taskCtx); briefErr != nil {
+		if freshBrief, briefErr := env.InjectTaskRuntimeConfig(provider, taskCtx); briefErr != nil {
 			return TaskResult{}, fmt.Errorf("prepare fresh OpenCode session after clock check: %w", briefErr)
 		} else {
 			runtimeBrief = freshBrief
@@ -9687,7 +9717,10 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		task.PriorSessionResumeUnavailable = true
 		execOpts.ResumeContinuityNotice = ""
 		taskCtx.PriorSessionResumed = false
-		if freshBrief, briefErr := execenv.InjectRuntimeConfig(env.WorkDir, provider, taskCtx); briefErr != nil {
+		if freshBrief, briefErr := env.InjectTaskRuntimeConfig(provider, taskCtx); briefErr != nil {
+			if env.IsolatedWorktree != nil && provider == "claude" {
+				return TaskResult{}, asEnvironmentSetupFailure(fmt.Errorf("prepare fresh isolated Claude runtime brief: %w", briefErr))
+			}
 			taskLog.Warn("execenv: re-inject cold runtime config for fresh retry failed (non-fatal)", "error", briefErr)
 		} else {
 			runtimeBrief = freshBrief

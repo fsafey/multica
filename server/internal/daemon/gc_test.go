@@ -535,6 +535,33 @@ func TestCleanTaskDir_RemovesDirectory(t *testing.T) {
 	}
 }
 
+func TestApplyGCAction_PreservesDirtySerialPublishBackWorktree(t *testing.T) {
+	d := newGCTestDaemon(t, http.NewServeMux())
+	root := createTaskDir(t, d.cfg.WorkspacesRoot, "ws1", "task-held", nil)
+	src := newLifecycleSourceRepo(t)
+	wt, err := execenv.PrepareIsolatedLocalWorktree(src, filepath.Join(root, "workdir"), "held", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(wt.WorkDir, "uncommitted.txt")
+	if err := os.WriteFile(path, []byte("unfinished work"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := wt.FinalizeSerialPublishBack(false, "claude", d.logger); !execenv.PublishBackWorktreePreserved(err) {
+		t.Fatalf("finalizer did not preserve dirty worktree: %v", err)
+	}
+
+	for _, action := range []gcAction{gcActionClean, gcActionOrphan, gcActionCleanArtifacts, gcActionCleanManagedArtifacts} {
+		var stats gcStats
+		if cleaned := d.applyGCAction(context.Background(), root, action, &stats); cleaned != 0 || stats.skipped != 1 {
+			t.Fatalf("action %v did not skip the preserved task root: %+v", action, stats)
+		}
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "unfinished work" {
+		t.Fatalf("preserved bytes = %q, %v", got, err)
+	}
+}
+
 func TestRunGC_SharedRootPreservesForeignDirectories(t *testing.T) {
 	t.Parallel()
 

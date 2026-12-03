@@ -192,6 +192,41 @@ func InjectRuntimeConfig(workDir, provider string, ctx TaskContextForEnv) (strin
 	return content, writeRuntimeConfigFile(path, content)
 }
 
+// InjectTaskRuntimeConfig keeps an isolated Claude task's brief alongside the
+// checkout. Claude loads memory from ancestor directories as well as the
+// checkout, so the task still starts with both sets of instructions.
+func (env *Environment) InjectTaskRuntimeConfig(provider string, ctx TaskContextForEnv) (string, error) {
+	if env.IsolatedWorktree == nil || provider != "claude" {
+		return InjectRuntimeConfig(env.WorkDir, provider, ctx)
+	}
+	content := buildMetaSkillContent(provider, ctx)
+	file, err := os.CreateTemp(env.RootDir, ".claude-runtime-*")
+	if err != nil {
+		return content, err
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.WriteString(content)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return content, err
+	}
+	// Replace the daemon's own file atomically, without following a symlink
+	// left at this path by a previous attempt.
+	return content, os.Rename(file.Name(), runtimeConfigPath(env.RootDir, provider))
+}
+
+// cleanupTaskRuntimeConfig is used by isolated finalizers. A tracked
+// CLAUDE.md is repository content and never a daemon cleanup target here.
+func (w *IsolatedLocalWorktree) cleanupTaskRuntimeConfig(provider string) error {
+	if provider != "claude" {
+		return CleanupRuntimeConfig(w.WorkDir, provider)
+	}
+	err := os.Remove(runtimeConfigPath(filepath.Dir(w.WorkDir), provider))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
 // runtimeConfigPath returns the absolute path to the runtime config file that
 // InjectRuntimeConfig writes for the given provider, or "" when the provider
 // has no file-based config target. Centralising the mapping keeps Inject /

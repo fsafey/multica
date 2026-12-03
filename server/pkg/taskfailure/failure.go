@@ -99,6 +99,9 @@ const (
 	ReasonProcessCleanupUnconfirmed Reason = "cleanup_unconfirmed"
 	ReasonProcessCleanupBlocked     Reason = "cleanup_blocked"
 
+	// A serial publish-back checkout holds work that the operator must inspect.
+	ReasonPublishBackWorktreePreserved Reason = "local_directory_publish_worktree_preserved"
+
 	// ReasonIterationLimit: the agent reached its per-run iteration
 	// cap and emitted a fallback "I reached the iteration limit"
 	// message. Treated as platform-side because it is a Multica-imposed
@@ -277,7 +280,7 @@ const (
 	ReasonAgentUnknown Reason = "agent_error.unknown"
 )
 
-// allReasons is the canonical ordered list of the 27 reasons. Order is
+// allReasons is the canonical ordered list of failure reasons. Order is
 // stable so callers (e.g. Prometheus collectors that pre-warm series via
 // AllReasons) can build deterministic label sets across restarts.
 //
@@ -296,6 +299,7 @@ var allReasons = []Reason{
 	ReasonTimeout,
 	ReasonProcessCleanupUnconfirmed,
 	ReasonProcessCleanupBlocked,
+	ReasonPublishBackWorktreePreserved,
 	ReasonIterationLimit,
 	ReasonAgentBlocked,
 	ReasonAPIInvalidRequest,
