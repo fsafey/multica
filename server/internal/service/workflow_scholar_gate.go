@@ -128,6 +128,18 @@ func scholarGateReviewedPath(passageKey, stage string) string {
 	return "pipeline-output/" + passageKey + "/" + file
 }
 
+// Native bundle results use bare SHA-256 hex. The Scholar wire uses an
+// algorithm prefix; normalize only at the binding boundary.
+func scholarWireArtifactDigest(digest string) string {
+	if scholarGateDigest.MatchString(digest) {
+		return digest
+	}
+	if prefixed := "sha256:" + digest; scholarGateDigest.MatchString(prefixed) {
+		return prefixed
+	}
+	return ""
+}
+
 func canonicalScholarGateID(value string) bool {
 	id, err := uuid.Parse(value)
 	return err == nil && id != uuid.Nil && id.String() == value
@@ -282,7 +294,7 @@ func (s *WorkflowService) CompleteScholarGate(
 			return fmt.Errorf("load Scholar gate predecessor: %w", err)
 		}
 		if dependency.CanonicalCommit != auth.Target.PredecessorCommit ||
-			dependency.ArtifactDigest != auth.Target.PredecessorArtifactDigest {
+			scholarWireArtifactDigest(dependency.ArtifactDigest) != auth.Target.PredecessorArtifactDigest {
 			return errors.New("Scholar gate authorization does not match integrated predecessor evidence")
 		}
 		receipt, err = recordScholarGate(ctx, qtx, node, auth, disposition)

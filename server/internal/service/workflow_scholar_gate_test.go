@@ -347,7 +347,7 @@ func TestPublicationWorkflowRejectsGateBypasses(t *testing.T) {
 
 // This test uses the existing workflow schema in the disposable service DB.
 func TestScholarGateRaceWithRunCancellation(t *testing.T) {
-	for _, scenario := range []string{"cancel-first", "held-first", "concurrent"} {
+	for _, scenario := range []string{"cancel-first", "held-first", "released-first", "concurrent"} {
 		t.Run(scenario, func(t *testing.T) { verifyScholarGateCancellation(t, scenario) })
 	}
 }
@@ -415,10 +415,11 @@ func verifyScholarGateCancellation(t *testing.T, scenario string) {
 		INSERT INTO workflow_node_attempt (id, node_id, claim_epoch, daemon_id, status, lease_expires_at)
 		VALUES ($1, $2, 1, 'fixture', 'integrated', now())
 	`, predecessorAttempt, predecessorID)
+	nativeDigest := strings.TrimPrefix(auth.Target.PredecessorArtifactDigest, "sha256:")
 	exec(`
 		INSERT INTO workflow_node_result (node_id, attempt_id, generation, claim_epoch, canonical_commit, artifact_digest)
 		VALUES ($1, $2, 1, 1, $3, $4)
-	`, predecessorID, predecessorAttempt, auth.Target.PredecessorCommit, auth.Target.PredecessorArtifactDigest)
+	`, predecessorID, predecessorAttempt, auth.Target.PredecessorCommit, nativeDigest)
 	svc := NewWorkflowService(db.New(pool), pool)
 	if _, err := svc.CompleteHumanGate(ctx, workspaceID, runID, gateID, newWorkflowUUID(), "approved", actor); err == nil ||
 		!strings.Contains(err.Error(), "sealed Scholar decision") {
@@ -450,6 +451,13 @@ func verifyScholarGateCancellation(t *testing.T, scenario string) {
 		result = apply()
 		if result.receipt.Disposition != "aborted" {
 			t.Fatalf("unused cancelled target did not abort: %+v", result)
+		}
+	case "released-first":
+		result = apply()
+		cancelErr = cancel()
+		if result.receipt.Disposition != "released" ||
+			result.receipt.PredecessorArtifactDigest != auth.Target.PredecessorArtifactDigest {
+			t.Fatalf("bare native bundle digest did not release the signed target: %+v", result)
 		}
 	case "held-first":
 		result = apply()
@@ -500,7 +508,7 @@ func verifyScholarGateCancellation(t *testing.T, scenario string) {
 		}
 		predecessor, err := db.New(pool).GetWorkflowHumanGateDependencyResult(ctx, gateID)
 		if err != nil || predecessor.CanonicalCommit != auth.Target.PredecessorCommit ||
-			predecessor.ArtifactDigest != auth.Target.PredecessorArtifactDigest {
+			predecessor.ArtifactDigest != nativeDigest {
 			t.Fatalf("cancellation discarded predecessor proof: %+v (%v)", predecessor, err)
 		}
 	default:
