@@ -5888,6 +5888,20 @@ func (d *Daemon) watchTaskCancellation(ctx context.Context, taskID string, pollI
 }
 
 func (d *Daemon) handleTask(ctx context.Context, task Task, slot int) {
+	if len(task.ScholarGraphQuestion) != 0 {
+		// This general runner supplies tool, session and checkout access. If
+		// capability negotiation ever hands it an informational task, refuse
+		// before resolving the runtime or reading any credential or evidence.
+		if err := d.reportTerminalTask(ctx, terminalTaskReport{
+			kind:          terminalTaskReportFail,
+			taskID:        task.ID,
+			errorMessage:  "qualified Scholar question runner is unavailable",
+			failureReason: taskfailure.ReasonInvalidTaskIdentity.String(),
+		}); err != nil {
+			d.logger.Error("report unqualified Scholar question task", "task_id", task.ID, "error", err)
+		}
+		return
+	}
 	d.mu.Lock()
 	rt, tracked := d.runtimeIndex[task.RuntimeID]
 	d.mu.Unlock()
