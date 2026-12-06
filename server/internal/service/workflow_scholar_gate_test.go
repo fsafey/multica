@@ -67,7 +67,15 @@ func TestScholarGateVerifiesSealAndRefusesIneligibleVerdicts(t *testing.T) {
 		"wrong citation":  func(a *scholarGateAuthorization) { a.Target.ReviewedPath = "other.md" },
 		"missing epoch":   func(a *scholarGateAuthorization) { a.Target.ClaimEpoch = nil },
 		"service gate 10": func(a *scholarGateAuthorization) { a.ActorKind = "service" },
-		"deferred":        func(a *scholarGateAuthorization) { a.Verdict = "deferred" },
+		"unattested service gate 02": func(a *scholarGateAuthorization) {
+			a.ActorKind, a.Target.Stage = "service", "02"
+			a.Target.ReviewedPath = scholarGateReviewedPath(a.Target.PassageKey, "02")
+		},
+		"unattested service gate 05": func(a *scholarGateAuthorization) {
+			a.ActorKind, a.Target.Stage = "service", "05"
+			a.Target.ReviewedPath = scholarGateReviewedPath(a.Target.PassageKey, "05")
+		},
+		"deferred": func(a *scholarGateAuthorization) { a.Verdict = "deferred" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			invalid := valid
@@ -227,32 +235,108 @@ func TestScholarGateReceiptDigestCanonicalizesReceipt(t *testing.T) {
 	}
 }
 
-func TestPublicationWorkflowRejectsLegacyGateAndImportedVerdict(t *testing.T) {
+func publicationWorkflowTestSpec(t *testing.T) WorkflowGraphSpec {
+	t.Helper()
 	spec := validWorkflowGraphSpec()
 	spec.WorkspaceID = util.MustParseUUID(publicationWorkspaceID)
 	spec.ProjectID = util.MustParseUUID(publicationProjectID)
 	spec.GraphKey = publicationGraphKey
 	spec.GraphVersion = publicationGraphV3
-	gate := WorkflowNodeSpec{
-		Key: "passage:gate-10", PassageKey: "passage", NodeKey: "gate-10",
-		IssueID: workflowTestUUID(3), ExecutorKind: "human_gate", DependsOn: []string{"passage:join"},
-		OutputContract: json.RawMessage(`{"operation":"comment_gate_v1","gate":"gate-10"}`),
+	spec.Metadata = json.RawMessage(`{"book_slug":"example-book"}`)
+	spec.Nodes = nil
+	for name, step := range publicationWorkflowSteps {
+		node := WorkflowNodeSpec{
+			Key: "passage:" + name, PassageKey: "passage", NodeKey: name,
+			IssueID: workflowTestUUID(11), ExecutorKind: step.kind,
+		}
+		for _, dep := range step.dependencies {
+			node.DependsOn = append(node.DependsOn, "passage:"+dep)
+		}
+		switch step.kind {
+		case "human_gate":
+			stage := strings.TrimPrefix(name, "gate-")
+			node.OutputContract = json.RawMessage(fmt.Sprintf(
+				`{"operation":"scholar_decision_gate_v1","gate":%q,"reviewed_path":%q}`,
+				name, scholarGateReviewedPath("passage", stage),
+			))
+		case "deterministic":
+			node.OutputContract = json.RawMessage(`{
+				"operation":"repository_command_v1",
+				"command":["uv","run","tools/workflow-issue-log-join.py","--passage","passage"],
+				"allowed_paths":["pipeline-output/passage/issue-log.md"]
+			}`)
+		case "agent":
+			node.AgentID, node.RuntimePoolID = workflowTestUUID(4), workflowTestUUID(5)
+			filename := step.requiredFile
+			if filename == "" {
+				filename = "issue-log.md"
+			}
+			node.OutputContract = json.RawMessage(fmt.Sprintf(
+				`{"allowed_paths":["pipeline-output/passage/%s"]}`, filename,
+			))
+		}
+		spec.Nodes = append(spec.Nodes, node)
 	}
-	spec.Nodes = append(spec.Nodes, gate)
-	if err := validateWorkflowGraph(spec); err == nil || !strings.Contains(err.Error(), scholarGateOperation) {
-		t.Fatalf("Publication gate accepted comment authority: %v", err)
+	return spec
+}
+
+func TestPublicationWorkflowRejectsGateBypasses(t *testing.T) {
+	if err := validateWorkflowGraph(publicationWorkflowTestSpec(t)); err != nil {
+		t.Fatalf("valid Publication v3 graph refused: %v", err)
 	}
-	spec.Nodes[len(spec.Nodes)-1].OutputContract = json.RawMessage(
-		`{"operation":"scholar_decision_gate_v1","gate":"gate-10","reviewed_path":"pipeline-output/passage/09-publication-edit.md"}`,
-	)
-	if err := validateWorkflowGraph(spec); err != nil {
-		t.Fatalf("valid Scholar gate graph refused: %v", err)
-	}
-	spec.ImportedCheckpoints = []WorkflowImportedCheckpointSpec{
-		{NodeKey: gate.Key, CanonicalCommit: "some-commit", ArtifactDigest: "some-digest"},
-	}
-	if err := validateWorkflowGraph(spec); err == nil || !strings.Contains(err.Error(), "requires a Scholar decision") {
-		t.Fatalf("manual Publication gate import accepted: %v", err)
+	for _, test := range []struct {
+		name string
+		want string
+		edit func(*WorkflowGraphSpec, int)
+	}{
+		{"legacy authority", scholarGateOperation, func(spec *WorkflowGraphSpec, gate int) {
+			spec.Nodes[gate].OutputContract = json.RawMessage(`{"operation":"comment_gate_v1","gate":"gate-10"}`)
+		}},
+		{"imported verdict", "requires a Scholar decision", func(spec *WorkflowGraphSpec, gate int) {
+			spec.ImportedCheckpoints = []WorkflowImportedCheckpointSpec{
+				{NodeKey: spec.Nodes[gate].Key, CanonicalCommit: "some-commit", ArtifactDigest: "some-digest"},
+			}
+		}},
+		{"gate omitted", "must depend on", func(spec *WorkflowGraphSpec, gate int) {
+			spec.Nodes = append(spec.Nodes[:gate], spec.Nodes[gate+1:]...)
+			for i := range spec.Nodes {
+				if spec.Nodes[i].NodeKey == "lead-10-finalize" {
+					spec.Nodes[i].DependsOn = []string{"passage:lead-09-review"}
+				}
+			}
+		}},
+		{"gate skipped", "must depend on", func(spec *WorkflowGraphSpec, _ int) {
+			for i := range spec.Nodes {
+				if spec.Nodes[i].NodeKey == "lead-10-finalize" {
+					spec.Nodes[i].DependsOn = []string{"passage:lead-09-review"}
+				}
+			}
+		}},
+		{"imported final", "not dependency-closed", func(spec *WorkflowGraphSpec, _ int) {
+			spec.ImportedCheckpoints = []WorkflowImportedCheckpointSpec{
+				{NodeKey: "passage:lead-10-finalize", CanonicalCommit: "some-commit", ArtifactDigest: "some-digest"},
+			}
+		}},
+		{"pre-gate final write", "cannot write", func(spec *WorkflowGraphSpec, _ int) {
+			for i := range spec.Nodes {
+				if spec.Nodes[i].NodeKey == "lead-09-review" {
+					spec.Nodes[i].OutputContract = json.RawMessage(`{"allowed_paths":["pipeline-output/passage/*"]}`)
+				}
+			}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			spec := publicationWorkflowTestSpec(t)
+			for i, node := range spec.Nodes {
+				if node.NodeKey == "gate-10" {
+					test.edit(&spec, i)
+					break
+				}
+			}
+			if err := validateWorkflowGraph(spec); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("validate error = %v, want %q", err, test.want)
+			}
+		})
 	}
 }
 

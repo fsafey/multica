@@ -497,6 +497,11 @@ func validateWorkflowGraph(spec WorkflowGraphSpec) error {
 	if hasDeterministicNode && !spec.IntegrationPoolID.Valid {
 		return errors.New("workflow graph with deterministic nodes requires integration_pool_id")
 	}
+	if publication {
+		if err := validatePublicationGraph(spec); err != nil {
+			return err
+		}
+	}
 	imported := make(map[string]struct{}, len(spec.ImportedCheckpoints))
 	for _, checkpoint := range spec.ImportedCheckpoints {
 		key := strings.TrimSpace(checkpoint.NodeKey)
@@ -569,6 +574,9 @@ func (s *WorkflowService) CreateWorkflowRun(ctx context.Context, spec WorkflowGr
 		}
 		if !sameUUID(issue.ProjectID, spec.ProjectID) {
 			return db.WorkflowRun{}, fmt.Errorf("issue for node %q does not belong to the workflow project", node.Key)
+		}
+		if isPublicationWorkflow(spec.ProjectID) && !sameUUID(issue.ParentIssueID, spec.AnchorIssueID) {
+			return db.WorkflowRun{}, fmt.Errorf("Publication passage issue for node %q is not a child of the anchor", node.Key)
 		}
 		if node.ExecutorKind == "agent" {
 			agent, err := s.Queries.GetAgent(ctx, node.AgentID)

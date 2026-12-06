@@ -183,17 +183,14 @@ func verifyScholarGateEnvelope(envelope ScholarGateEnvelope, publicKey ed25519.P
 	if auth.Verdict != "approved" && (auth.Reason == nil || utf8.RuneCountInString(strings.TrimSpace(*auth.Reason)) < 8) {
 		return auth, ErrScholarGateUnauthorized
 	}
-	switch auth.ActorKind {
-	case "human":
-		switch auth.Verdict {
-		case "approved", "rejected", "changes_requested":
-		default:
-			return auth, ErrScholarGateUnauthorized
-		}
-	case "service":
-		if auth.Verdict != "approved" || target.Stage == "10" {
-			return auth, ErrScholarGateUnauthorized
-		}
+	// The Scholar producer signature does not attest that the independent
+	// checker ran on this predecessor. Keep service promotion closed until
+	// a separate checker attestation is available.
+	if auth.ActorKind != "human" {
+		return auth, ErrScholarGateUnauthorized
+	}
+	switch auth.Verdict {
+	case "approved", "rejected", "changes_requested":
 	default:
 		return auth, ErrScholarGateUnauthorized
 	}
