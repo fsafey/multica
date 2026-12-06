@@ -266,6 +266,7 @@ func daemonCommonCapabilities() []string {
 		protocol.DaemonCapabilityCheckoutKeepsWorkV1,
 		protocol.DaemonCapabilityJoinedWakeupsV1,
 		protocol.DaemonCapabilityWorkflowStatusRulesV1,
+		protocol.DaemonCapabilityPublicationOutputChecksV1,
 		protocol.DaemonCapabilityCLICommentSteerV1,
 	}
 }
@@ -883,11 +884,11 @@ func (c *Client) RenewWorkflowIntegrationLease(ctx context.Context, eventID stri
 	return c.postJSON(ctx, fmt.Sprintf("/api/daemon/workflow-integrations/%s/lease", eventID), map[string]any{}, nil)
 }
 
-func (c *Client) CompleteWorkflowIntegration(ctx context.Context, eventID, canonicalCommit string) error {
+func (c *Client) CompleteWorkflowIntegration(ctx context.Context, eventID, canonicalCommit string, verifiedPaths []string) error {
 	return c.postJSONWithRetry(
 		ctx,
 		fmt.Sprintf("/api/daemon/workflow-integrations/%s/complete", eventID),
-		map[string]any{"canonical_commit": canonicalCommit},
+		map[string]any{"canonical_commit": canonicalCommit, "verified_output_paths": verifiedPaths},
 		nil,
 		defaultTerminalRetrySchedule,
 	)

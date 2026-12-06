@@ -4,46 +4,83 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"path"
 	"slices"
-	"strings"
 
 	"github.com/jackc/pgx/v5/pgtype"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
 type publicationWorkflowStep struct {
 	kind         string
 	dependencies []string
-	requiredFile string
+	outputs      []string
+	required     []string
 }
 
-// These are the authority-bearing edges of the Publication v3 factory. A
-// workspace admin can submit a graph directly, so factory checks alone do
-// not protect an omitted gate, a bypass edge or a pre-gate final write.
+// Keep the Publication v3 factory's per-node write boundaries at admission.
+// Workspace admins can submit graphs directly, so later nodes cannot be
+// allowed to rewrite a Scholar-reviewed artifact from an earlier step.
 var publicationWorkflowSteps = map[string]publicationWorkflowStep{
-	"lead-preparation":   {"agent", nil, ""},
-	"terminology-02":     {"agent", []string{"lead-preparation"}, "02-glossary.md"},
-	"gate-02":            {"human_gate", []string{"terminology-02"}, ""},
-	"translation-03-04":  {"agent", []string{"gate-02"}, ""},
-	"revision-05":        {"agent", []string{"translation-03-04"}, "05-bilingual-revision.md"},
-	"gate-05":            {"human_gate", []string{"revision-05"}, ""},
-	"lead-resolution-06": {"agent", []string{"gate-05"}, ""},
-	"cultural-07":        {"agent", []string{"lead-resolution-06"}, ""},
-	"sme-08":             {"agent", []string{"lead-resolution-06"}, ""},
-	"join-07-08":         {"deterministic", []string{"cultural-07", "sme-08"}, ""},
-	"lead-09-review":     {"agent", []string{"join-07-08"}, "09-publication-edit.md"},
-	"gate-10":            {"human_gate", []string{"lead-09-review"}, ""},
-	"lead-10-finalize":   {"agent", []string{"gate-10"}, "10-final.md"},
+	"lead-preparation": {
+		kind: "agent", outputs: []string{"01-segmented.md", "issue-log.md", "quran-evidence-index.json", "quran-evidence/"},
+		required: []string{"01-segmented.md", "issue-log.md"},
+	},
+	"terminology-02": {
+		kind: "agent", dependencies: []string{"lead-preparation"},
+		outputs: []string{"02-candidate-glossary.yaml", "02-glossary.md", "issue-log.md"},
+	},
+	"gate-02": {kind: "human_gate", dependencies: []string{"terminology-02"}},
+	"translation-03-04": {
+		kind: "agent", dependencies: []string{"gate-02"},
+		outputs: []string{"03-t1-translation.md", "04-translator-self-review.md"},
+	},
+	"revision-05": {
+		kind: "agent", dependencies: []string{"translation-03-04"},
+		outputs: []string{"05-bilingual-revision.md", "issue-log.md"},
+	},
+	"gate-05": {kind: "human_gate", dependencies: []string{"revision-05"}},
+	"lead-resolution-06": {
+		kind: "agent", dependencies: []string{"gate-05"},
+		outputs: []string{"06-review-resolution.md", "issue-log.md"},
+	},
+	"cultural-07": {
+		kind: "agent", dependencies: []string{"lead-resolution-06"},
+		outputs: []string{"07-cultural-review.md", "07-blocker-proposals.json"},
+	},
+	"sme-08": {
+		kind: "agent", dependencies: []string{"lead-resolution-06"},
+		outputs: []string{"08-sme-review.md", "08-blocker-proposals.json"},
+	},
+	"join-07-08": {
+		kind: "deterministic", dependencies: []string{"cultural-07", "sme-08"},
+		outputs: []string{"issue-log.md"},
+	},
+	"lead-09-review": {
+		kind: "agent", dependencies: []string{"join-07-08"},
+		outputs: []string{"09-publication-edit.md", "issue-log.md"}, required: []string{"09-publication-edit.md"},
+	},
+	"gate-10": {kind: "human_gate", dependencies: []string{"lead-09-review"}},
+	"lead-10-finalize": {
+		kind: "agent", dependencies: []string{"gate-10"},
+		outputs: []string{"10-final.md"}, required: []string{"10-final.md"},
+	},
 }
 
-func validatePublicationGraph(spec WorkflowGraphSpec) error {
+func publicationGraphBook(spec WorkflowGraphSpec) (string, error) {
 	var metadata struct {
 		BookSlug string `json:"book_slug"`
 	}
 	if err := json.Unmarshal(spec.Metadata, &metadata); err != nil || !scholarGateSlug.MatchString(metadata.BookSlug) {
-		return fmt.Errorf("Publication graph requires an exact book slug")
+		return "", fmt.Errorf("Publication graph requires an exact book slug")
 	}
+	return metadata.BookSlug, nil
+}
 
+func validatePublicationGraph(spec WorkflowGraphSpec) error {
+	book, err := publicationGraphBook(spec)
+	if err != nil {
+		return err
+	}
 	passageIssues := make(map[string]pgtype.UUID)
 	issuePassages := make(map[pgtype.UUID]string)
 	nodes := make(map[string]bool, len(spec.Nodes))
@@ -72,10 +109,8 @@ func validatePublicationGraph(spec WorkflowGraphSpec) error {
 				return fmt.Errorf("Publication node %q must depend on %q", node.Key, dependency)
 			}
 		}
-		if step.kind != "human_gate" {
-			if err := validatePublicationGraphOutputs(node, step, metadata.BookSlug); err != nil {
-				return err
-			}
+		if _, err := canonicalPublicationContract(node, book); err != nil {
+			return err
 		}
 	}
 	for passage := range passageIssues {
@@ -88,60 +123,86 @@ func validatePublicationGraph(spec WorkflowGraphSpec) error {
 	return nil
 }
 
-func validatePublicationGraphOutputs(node WorkflowNodeSpec, step publicationWorkflowStep, book string) error {
-	var contract struct {
-		Operation      string   `json:"operation"`
-		TimeoutSeconds int32    `json:"timeout_seconds"`
-		WriteSet       []string `json:"write_set"`
-		Command        []string `json:"command"`
-		AllowedPaths   []string `json:"allowed_paths"`
-		RequiredPaths  []string `json:"required_paths"`
+type publicationNodeOutputContract struct {
+	Operation      string   `json:"operation,omitempty"`
+	Command        []string `json:"command,omitempty"`
+	TimeoutSeconds int32    `json:"timeout_seconds,omitempty"`
+	AllowedPaths   []string `json:"allowed_paths"`
+	RequiredPaths  []string `json:"required_paths"`
+	WriteSet       []string `json:"write_set,omitempty"`
+}
+
+func publicationNodeOutputPaths(node WorkflowNodeSpec, book string) (allowed, required []string) {
+	step := publicationWorkflowSteps[node.NodeKey]
+	prefix := "pipeline-output/" + node.PassageKey + "/"
+	for _, name := range step.outputs {
+		allowed = append(allowed, prefix+name)
 	}
+	if node.NodeKey == "lead-10-finalize" {
+		allowed = append(allowed, "pipeline-output/_book-state-"+book+".md")
+	}
+	if len(step.required) == 0 {
+		return allowed, allowed
+	}
+	for _, name := range step.required {
+		required = append(required, prefix+name)
+	}
+	return allowed, required
+}
+
+func equalPublicationPaths(left, right []string) bool {
+	a, b := slices.Clone(left), slices.Clone(right)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
+}
+
+func canonicalPublicationContract(node WorkflowNodeSpec, book string) (json.RawMessage, error) {
+	if node.ExecutorKind == "human_gate" {
+		var contract scholarGateContract
+		if err := strictPublicationContractJSON(node.OutputContract, &contract, "operation", "gate", "reviewed_path"); err != nil {
+			return nil, err
+		}
+		return json.Marshal(contract)
+	}
+	var contract publicationNodeOutputContract
 	keys := []string{"allowed_paths", "required_paths", "write_set"}
-	if step.kind == "deterministic" {
-		keys = []string{"allowed_paths", "operation", "command", "timeout_seconds"}
+	if node.ExecutorKind == "deterministic" {
+		keys = []string{"allowed_paths", "required_paths", "operation", "command", "timeout_seconds"}
 	}
 	if err := strictPublicationContractJSON(node.OutputContract, &contract, keys...); err != nil {
-		return fmt.Errorf("Publication node %q has an invalid output contract: %w", node.Key, err)
+		return nil, fmt.Errorf("Publication node %q has an invalid output contract: %w", node.Key, err)
 	}
-	if len(contract.AllowedPaths) == 0 {
-		return fmt.Errorf("Publication node %q requires bounded output paths", node.Key)
+	expected, required := publicationNodeOutputPaths(node, book)
+	if !equalPublicationPaths(contract.AllowedPaths, expected) {
+		return nil, fmt.Errorf("Publication node %q must use its exact factory write paths", node.Key)
 	}
-	if len(contract.WriteSet) != 0 && !slices.Equal(contract.AllowedPaths, contract.WriteSet) {
-		return fmt.Errorf("Publication node %q declares a conflicting write_set", node.Key)
+	if len(contract.WriteSet) != 0 && !equalPublicationPaths(contract.WriteSet, expected) {
+		return nil, fmt.Errorf("Publication node %q declares a conflicting write_set", node.Key)
 	}
-	for _, required := range contract.RequiredPaths {
-		if !slices.Contains(contract.AllowedPaths, required) {
-			return fmt.Errorf("Publication node %q requires output outside its allowed paths", node.Key)
-		}
+	if len(contract.RequiredPaths) != 0 && !equalPublicationPaths(contract.RequiredPaths, required) {
+		return nil, fmt.Errorf("Publication node %q must use its exact required outputs", node.Key)
 	}
-	prefix := "pipeline-output/" + node.PassageKey + "/"
-	finalPath := prefix + "10-final.md"
-	if node.NodeKey == "join-07-08" && (!slices.Equal(contract.Command, []string{
-		"uv", "run", "tools/workflow-issue-log-join.py", "--passage", node.PassageKey,
-	}) || !slices.Equal(contract.AllowedPaths, []string{prefix + "issue-log.md"})) {
-		return fmt.Errorf("Publication join %q requires the canonical command and output", node.Key)
+	if node.NodeKey == "join-07-08" && (contract.Operation != "repository_command_v1" ||
+		!slices.Equal(contract.Command, []string{"uv", "run", "tools/workflow-issue-log-join.py", "--passage", node.PassageKey}) ||
+		contract.TimeoutSeconds != 60) {
+		return nil, fmt.Errorf("Publication join %q requires the canonical command and timeout", node.Key)
 	}
-	for _, output := range contract.AllowedPaths {
-		if node.NodeKey == "lead-10-finalize" {
-			if output == finalPath || output == "pipeline-output/_book-state-"+book+".md" {
-				continue
-			}
-		} else if output == prefix+"quran-evidence/" && node.NodeKey == "lead-preparation" {
-			continue
-		} else if strings.HasPrefix(output, prefix) && path.Dir(output)+"/" == prefix &&
-			path.Clean(output) == output && strings.TrimSpace(output) == output && !strings.ContainsAny(output, "*?[\\") &&
-			output != finalPath && !strings.HasSuffix(output, "/") {
-			continue
-		}
-		return fmt.Errorf("Publication node %q cannot write %q", node.Key, output)
+	contract.AllowedPaths = expected
+	contract.RequiredPaths = required
+	contract.WriteSet = nil
+	return json.Marshal(contract)
+}
+
+func validatePublicationIntegrationOutputs(run db.WorkflowRun, node db.WorkflowNode, commit string, verified []string) error {
+	book, err := publicationGraphBook(WorkflowGraphSpec{Metadata: run.Metadata})
+	if err != nil {
+		return err
 	}
-	if step.requiredFile != "" {
-		required := prefix + step.requiredFile
-		if !slices.Contains(contract.AllowedPaths, required) ||
-			(len(contract.RequiredPaths) != 0 && !slices.Contains(contract.RequiredPaths, required)) {
-			return fmt.Errorf("Publication node %q must produce %q", node.Key, required)
-		}
+	spec := WorkflowNodeSpec{PassageKey: node.PassageKey, NodeKey: node.NodeKey, ExecutorKind: node.ExecutorKind}
+	_, required := publicationNodeOutputPaths(spec, book)
+	if len(required) == 0 || !scholarGateCommit.MatchString(commit) || !equalPublicationPaths(verified, required) {
+		return fmt.Errorf("Publication integration requires verified regular files in the exact canonical commit")
 	}
 	return nil
 }

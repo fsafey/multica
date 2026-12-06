@@ -263,17 +263,16 @@ func publicationWorkflowTestSpec(t *testing.T) WorkflowGraphSpec {
 			node.OutputContract = json.RawMessage(`{
 				"operation":"repository_command_v1",
 				"command":["uv","run","tools/workflow-issue-log-join.py","--passage","passage"],
-				"allowed_paths":["pipeline-output/passage/issue-log.md"]
+				"allowed_paths":["pipeline-output/passage/issue-log.md"], "timeout_seconds":60
 			}`)
 		case "agent":
 			node.AgentID, node.RuntimePoolID = workflowTestUUID(4), workflowTestUUID(5)
-			filename := step.requiredFile
-			if filename == "" {
-				filename = "issue-log.md"
+			allowed, _ := publicationNodeOutputPaths(node, "example-book")
+			raw, err := json.Marshal(map[string][]string{"allowed_paths": allowed})
+			if err != nil {
+				t.Fatal(err)
 			}
-			node.OutputContract = json.RawMessage(fmt.Sprintf(
-				`{"allowed_paths":["pipeline-output/passage/%s"]}`, filename,
-			))
+			node.OutputContract = raw
 		}
 		spec.Nodes = append(spec.Nodes, node)
 	}
@@ -292,7 +291,7 @@ func TestPublicationWorkflowRejectsGateBypasses(t *testing.T) {
 		{"legacy authority", scholarGateOperation, func(spec *WorkflowGraphSpec, gate int) {
 			spec.Nodes[gate].OutputContract = json.RawMessage(`{"operation":"comment_gate_v1","gate":"gate-10"}`)
 		}},
-		{"imported verdict", "requires verified Scholar gate ancestry", func(spec *WorkflowGraphSpec, gate int) {
+		{"imported verdict", "requires verified checkpoint provenance", func(spec *WorkflowGraphSpec, gate int) {
 			spec.ImportedCheckpoints = []WorkflowImportedCheckpointSpec{
 				{NodeKey: spec.Nodes[gate].Key, CanonicalCommit: "some-commit", ArtifactDigest: "some-digest"},
 			}
@@ -312,17 +311,29 @@ func TestPublicationWorkflowRejectsGateBypasses(t *testing.T) {
 				}
 			}
 		}},
-		{"imported final", "requires verified Scholar gate ancestry", func(spec *WorkflowGraphSpec, _ int) {
+		{"imported final", "requires verified checkpoint provenance", func(spec *WorkflowGraphSpec, _ int) {
 			spec.ImportedCheckpoints = []WorkflowImportedCheckpointSpec{
 				{NodeKey: "passage:lead-10-finalize", CanonicalCommit: "some-commit", ArtifactDigest: "some-digest"},
 			}
 		}},
-		{"imported first successor", "requires verified Scholar gate ancestry", func(spec *WorkflowGraphSpec, _ int) {
+		{"imported first successor", "requires verified checkpoint provenance", func(spec *WorkflowGraphSpec, _ int) {
 			spec.ImportedCheckpoints = []WorkflowImportedCheckpointSpec{
 				{NodeKey: "passage:translation-03-04", CanonicalCommit: "some-commit", ArtifactDigest: "some-digest"},
 			}
 		}},
-		{"pre-gate final write", "cannot write", func(spec *WorkflowGraphSpec, _ int) {
+		{"unverified pre-gate checkpoint", "requires verified checkpoint provenance", func(spec *WorkflowGraphSpec, _ int) {
+			spec.ImportedCheckpoints = []WorkflowImportedCheckpointSpec{
+				{NodeKey: "passage:lead-preparation", CanonicalCommit: strings.Repeat("a", 40), ArtifactDigest: "sha256:" + strings.Repeat("b", 64)},
+			}
+		}},
+		{"later node rewrites approved glossary", "exact factory write paths", func(spec *WorkflowGraphSpec, _ int) {
+			for i := range spec.Nodes {
+				if spec.Nodes[i].NodeKey == "translation-03-04" {
+					spec.Nodes[i].OutputContract = json.RawMessage(`{"allowed_paths":["pipeline-output/passage/03-t1-translation.md","pipeline-output/passage/04-translator-self-review.md","pipeline-output/passage/02-glossary.md"]}`)
+				}
+			}
+		}},
+		{"pre-gate final write", "exact factory write paths", func(spec *WorkflowGraphSpec, _ int) {
 			for i := range spec.Nodes {
 				if spec.Nodes[i].NodeKey == "lead-09-review" {
 					spec.Nodes[i].OutputContract = json.RawMessage(`{"allowed_paths":["pipeline-output/passage/*"]}`)

@@ -505,17 +505,12 @@ func validateWorkflowGraph(spec WorkflowGraphSpec) error {
 	imported := make(map[string]struct{}, len(spec.ImportedCheckpoints))
 	for _, checkpoint := range spec.ImportedCheckpoints {
 		key := strings.TrimSpace(checkpoint.NodeKey)
-		node, exists := byKey[key]
+		_, exists := byKey[key]
 		if !exists {
 			return fmt.Errorf("imported checkpoint references unknown workflow node %q", key)
 		}
 		if publication {
-			switch node.NodeKey {
-			case "lead-preparation", "terminology-02":
-				// Only checkpoints before the first Scholar gate can lack gate ancestry.
-			default:
-				return fmt.Errorf("imported Publication checkpoint %q requires verified Scholar gate ancestry", key)
-			}
+			return fmt.Errorf("imported Publication checkpoint %q requires verified checkpoint provenance", key)
 		}
 		if _, duplicate := imported[key]; duplicate {
 			return fmt.Errorf("duplicate imported checkpoint for workflow node %q", key)
@@ -618,6 +613,23 @@ func (s *WorkflowService) CreateWorkflowRun(ctx context.Context, spec WorkflowGr
 			if !bound {
 				return db.WorkflowRun{}, fmt.Errorf("agent for node %q is not enabled in its runtime pool", node.Key)
 			}
+		}
+	}
+
+	if isPublicationWorkflow(spec.ProjectID) {
+		book, err := publicationGraphBook(spec)
+		if err != nil {
+			return db.WorkflowRun{}, err
+		}
+		// Persist the canonical representation built by the same checker used
+		// during admission. Keep the caller's submitted node slice unchanged.
+		spec.Nodes = append([]WorkflowNodeSpec(nil), spec.Nodes...)
+		for index, node := range spec.Nodes {
+			contract, err := canonicalPublicationContract(node, book)
+			if err != nil {
+				return db.WorkflowRun{}, err
+			}
+			spec.Nodes[index].OutputContract = contract
 		}
 	}
 
@@ -1007,6 +1019,7 @@ func (s *WorkflowService) ClaimIntegrationJobs(
 	daemonID string,
 	runtimeIDs []pgtype.UUID,
 	maxJobs int,
+	allowPublicationOutputs ...bool,
 ) ([]db.ClaimWorkflowIntegrationJobRow, error) {
 	if strings.TrimSpace(daemonID) == "" || len(runtimeIDs) == 0 || maxJobs < 1 {
 		return nil, nil
@@ -1022,8 +1035,9 @@ func (s *WorkflowService) ClaimIntegrationJobs(
 				return fmt.Errorf("acquire workflow integration claim lock: %w", err)
 			}
 			claimed, err := qtx.ClaimWorkflowIntegrationJob(ctx, db.ClaimWorkflowIntegrationJobParams{
-				RuntimeIds: runtimeIDs,
-				DaemonID:   optionalText(daemonID),
+				AllowPublicationOutputChecks: len(allowPublicationOutputs) > 0 && allowPublicationOutputs[0],
+				RuntimeIds:                   runtimeIDs,
+				DaemonID:                     optionalText(daemonID),
 			})
 			if err != nil {
 				return err
@@ -1109,6 +1123,7 @@ func (s *WorkflowService) AcceptIntegratedResult(
 	eventID, nodeID, attemptID pgtype.UUID,
 	claimEpoch int64,
 	canonicalCommit string,
+	verifiedPaths []string,
 ) (db.WorkflowNodeResult, error) {
 	canonicalCommit = strings.TrimSpace(canonicalCommit)
 	if canonicalCommit == "" {
@@ -1132,6 +1147,19 @@ func (s *WorkflowService) AcceptIntegratedResult(
 		if !errors.Is(existingErr, pgx.ErrNoRows) {
 			return fmt.Errorf("load accepted workflow result: %w", existingErr)
 		}
+		node, err := qtx.GetWorkflowNode(ctx, nodeID)
+		if err != nil {
+			return err
+		}
+		run, err := qtx.GetWorkflowRun(ctx, node.RunID)
+		if err != nil {
+			return err
+		}
+		if isPublicationWorkflow(run.ProjectID) && run.GraphVersion == publicationGraphV3 {
+			if err := validatePublicationIntegrationOutputs(run, node, canonicalCommit, verifiedPaths); err != nil {
+				return err
+			}
+		}
 		if _, err := qtx.MarkWorkflowNodeIntegrating(ctx, db.MarkWorkflowNodeIntegratingParams{
 			NodeID:     nodeID,
 			AttemptID:  attemptID,
@@ -1154,7 +1182,7 @@ func (s *WorkflowService) AcceptIntegratedResult(
 		}); err != nil {
 			return fmt.Errorf("mark workflow attempt integrated: %w", err)
 		}
-		node, err := qtx.CompleteWorkflowNode(ctx, db.CompleteWorkflowNodeParams{
+		node, err = qtx.CompleteWorkflowNode(ctx, db.CompleteWorkflowNodeParams{
 			NodeID:     nodeID,
 			AttemptID:  attemptID,
 			ClaimEpoch: claimEpoch,

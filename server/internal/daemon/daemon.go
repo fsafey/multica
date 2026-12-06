@@ -6500,8 +6500,9 @@ func appendTaskResultComment(comment, note string) string {
 }
 
 type workflowNodeOutputContract struct {
-	AllowedPaths []string `json:"allowed_paths"`
-	WriteSet     []string `json:"write_set"`
+	RequiredPaths []string `json:"required_paths"`
+	AllowedPaths  []string `json:"allowed_paths"`
+	WriteSet      []string `json:"write_set"`
 }
 
 type workflowBundleManifest struct {

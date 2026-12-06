@@ -26,6 +26,7 @@ type deterministicWorkflowContract struct {
 	Operation      string   `json:"operation"`
 	Command        []string `json:"command"`
 	AllowedPaths   []string `json:"allowed_paths"`
+	RequiredPaths  []string `json:"required_paths,omitempty"`
 	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
 }
 
@@ -139,7 +140,14 @@ func (d *Daemon) handleWorkflowIntegration(ctx context.Context, task Task, logge
 		d.reportWorkflowIntegrationFailure(ctx, job, err, !errors.As(err, &conflict), logger)
 		return
 	}
-	if err := d.client.CompleteWorkflowIntegration(integrationCtx, job.EventID, canonicalCommit); err != nil {
+	var contract struct {
+		RequiredPaths []string `json:"required_paths"`
+	}
+	if err := json.Unmarshal(job.OutputContract, &contract); err != nil {
+		d.reportWorkflowIntegrationFailure(ctx, job, err, false, logger)
+		return
+	}
+	if err := d.client.CompleteWorkflowIntegration(integrationCtx, job.EventID, canonicalCommit, contract.RequiredPaths); err != nil {
 		// The canonical commit already carries a durable provenance trailer.
 		// A later lease owner will detect it and replay acceptance without
 		// applying the diff twice.
@@ -213,6 +221,9 @@ func integrateDeterministicWorkflowNode(
 		"1",
 	); err == nil && existing != "" {
 		if ok, _ := integrationGitSuccess(ctx, sourceRepo, "merge-base", "--is-ancestor", existing, "HEAD"); ok {
+			if err := verifyWorkflowRequiredTree(ctx, sourceRepo, existing, contract.RequiredPaths); err != nil {
+				return "", err
+			}
 			logger.Info("deterministic workflow integration already present", "canonical_commit", existing)
 			return existing, nil
 		}
@@ -281,6 +292,9 @@ func integrateDeterministicWorkflowNode(
 	if err != nil {
 		return "", fmt.Errorf("resolve deterministic integration commit: %w", err)
 	}
+	if err := verifyWorkflowRequiredTree(ctx, worktreePath, integrationCommit, contract.RequiredPaths); err != nil {
+		return "", err
+	}
 	if current, err := integrationGitOutput(ctx, sourceRepo, "rev-parse", "--verify", "HEAD^{commit}"); err != nil {
 		return "", fmt.Errorf("recheck canonical head: %w", err)
 	} else if current != canonicalBase {
@@ -322,6 +336,34 @@ func (d *Daemon) reportWorkflowIntegrationFailure(
 	}
 }
 
+// Check the exact resulting tree, so an unchanged regular file counts but
+// a missing file, a symlink or a gitlink cannot satisfy a required output.
+func verifyWorkflowRequiredTree(ctx context.Context, repo, commit string, required []string) error {
+	if len(required) == 0 {
+		return nil
+	}
+	args := append([]string{"--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit, "--"}, required...)
+	raw, err := integrationGitOutputBytes(ctx, repo, args...)
+	if err != nil {
+		return fmt.Errorf("inspect required workflow outputs: %w", err)
+	}
+	regular := make(map[string]bool, len(required))
+	for _, entry := range bytes.Split(raw, []byte{0}) {
+		header, path, ok := bytes.Cut(entry, []byte{'\t'})
+		fields := bytes.Fields(header)
+		if ok && len(fields) == 3 && (string(fields[0]) == "100644" || string(fields[0]) == "100755") &&
+			string(fields[1]) == "blob" {
+			regular[string(path)] = true
+		}
+	}
+	for _, path := range required {
+		if !regular[path] {
+			return &workflowIntegrationConflictError{cause: fmt.Errorf("workflow required regular file %q is missing", path)}
+		}
+	}
+	return nil
+}
+
 func integrateWorkflowBundle(
 	ctx context.Context,
 	sourceRepo, bundlePath, worktreePath string,
@@ -342,6 +384,10 @@ func integrateWorkflowBundle(
 		manifest.ResultCommit != job.ResultCommit ||
 		manifest.BundleSHA256 != job.ArtifactDigest {
 		return "", &workflowIntegrationConflictError{cause: errors.New("workflow bundle manifest does not match integration job")}
+	}
+	var contract workflowNodeOutputContract
+	if err := json.Unmarshal(job.OutputContract, &contract); err != nil {
+		return "", &workflowIntegrationConflictError{cause: fmt.Errorf("read workflow output requirements: %w", err)}
 	}
 	allowedPaths, err := workflowAllowedPaths(job.OutputContract)
 	if err != nil {
@@ -368,6 +414,9 @@ func integrateWorkflowBundle(
 		"1",
 	); err == nil && existing != "" {
 		if ok, _ := integrationGitSuccess(ctx, sourceRepo, "merge-base", "--is-ancestor", existing, "HEAD"); ok {
+			if err := verifyWorkflowRequiredTree(ctx, sourceRepo, existing, contract.RequiredPaths); err != nil {
+				return "", err
+			}
 			logger.Info("workflow integration already present", "canonical_commit", existing)
 			return existing, nil
 		}
@@ -448,6 +497,9 @@ func integrateWorkflowBundle(
 	integrationCommit, err := integrationGitOutput(ctx, worktreePath, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
 		return "", fmt.Errorf("resolve integration commit: %w", err)
+	}
+	if err := verifyWorkflowRequiredTree(ctx, worktreePath, integrationCommit, contract.RequiredPaths); err != nil {
+		return "", err
 	}
 	if current, err := integrationGitOutput(ctx, sourceRepo, "rev-parse", "--verify", "HEAD^{commit}"); err != nil {
 		return "", fmt.Errorf("recheck canonical head: %w", err)

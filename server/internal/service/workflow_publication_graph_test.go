@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
 func TestPublicationWorkflowOutputContractKeepsAuthorityThroughJSONB(t *testing.T) {
@@ -12,7 +14,10 @@ func TestPublicationWorkflowOutputContractKeepsAuthorityThroughJSONB(t *testing.
 	pool := sharedTestPool(t)
 	spec := publicationWorkflowTestSpec(t)
 	for i := range spec.Nodes {
-		raw := spec.Nodes[i].OutputContract
+		raw, err := canonicalPublicationContract(spec.Nodes[i], "example-book")
+		if err != nil {
+			t.Fatal(err)
+		}
 		var roundtrip []byte
 		if err := pool.QueryRow(ctx, "SELECT $1::jsonb", raw).Scan(&roundtrip); err != nil {
 			t.Fatal(err)
@@ -66,7 +71,7 @@ func TestPublicationWorkflowRejectsAmbiguousExecutionFields(t *testing.T) {
 			{`{"operation":"repository_command_v1","command":["forbidden"],"Command":["uv","run","tools/workflow-issue-log-join.py","--passage","passage"],"allowed_paths":["pipeline-output/passage/issue-log.md"]}`, "invalid or duplicate output contract key"},
 		},
 		"lead-09-review": {
-			{`{"allowed_paths":["pipeline-output/passage/09-publication-edit.md"],"write_set":["pipeline-output/passage/10-final.md"]}`, "conflicting write_set"},
+			{`{"allowed_paths":["pipeline-output/passage/09-publication-edit.md","pipeline-output/passage/issue-log.md"],"write_set":["pipeline-output/passage/10-final.md"]}`, "conflicting write_set"},
 			{`{"allowed_paths":["pipeline-output/passage/09-publication-edit.md"],"Required_Paths":[]}`, "invalid or duplicate output contract key"},
 		},
 	}
@@ -85,5 +90,20 @@ func TestPublicationWorkflowRejectsAmbiguousExecutionFields(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPublicationIntegrationRequiresExactOutputReport(t *testing.T) {
+	run := db.WorkflowRun{Metadata: json.RawMessage(`{"book_slug":"example-book"}`)}
+	node := db.WorkflowNode{PassageKey: "passage", NodeKey: "lead-10-finalize", ExecutorKind: "agent"}
+	commit := strings.Repeat("a", 40)
+	final := "pipeline-output/passage/10-final.md"
+	if err := validatePublicationIntegrationOutputs(run, node, commit, []string{final}); err != nil {
+		t.Fatal(err)
+	}
+	for _, paths := range [][]string{nil, {"pipeline-output/_book-state-example-book.md"}, {final, final}} {
+		if err := validatePublicationIntegrationOutputs(run, node, commit, paths); err == nil {
+			t.Fatalf("accepted incomplete or ambiguous output report: %v", paths)
+		}
 	}
 }

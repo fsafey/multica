@@ -216,3 +216,50 @@ func TestIntegrateDeterministicWorkflowNodeCreatesReplayableNoopCheckpoint(t *te
 		t.Fatalf("replay commit = %s, want %s", second, first)
 	}
 }
+
+func TestIntegrateWorkflowBundleRequiresRegularOutputInCanonicalTree(t *testing.T) {
+	for _, scenario := range []string{"unchanged regular file", "missing file", "symlink"} {
+		t.Run(scenario, func(t *testing.T) {
+			repo, base := workflowTestRepo(t)
+			required := "base.txt"
+			if scenario == "missing file" {
+				required = "missing-review.md"
+			}
+			if scenario == "symlink" {
+				required = "review-link.md"
+				if err := os.Symlink("base.txt", filepath.Join(repo, required)); err != nil {
+					t.Fatal(err)
+				}
+				workflowTestGit(t, repo, "add", required)
+				workflowTestGit(t, repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Track review link")
+				base = workflowTestGit(t, repo, "rev-parse", "HEAD")
+			}
+			bundle, job := workflowTestBundle(t, repo, base, "issue-log.md", "Reviewed.\n", "node", "attempt", 1)
+			job.OutputContract, _ = json.Marshal(workflowNodeOutputContract{
+				AllowedPaths:  []string{"issue-log.md", required},
+				RequiredPaths: []string{required},
+			})
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			commit, err := integrateWorkflowBundle(context.Background(), repo, bundle, filepath.Join(t.TempDir(), "integrate"), job, logger)
+			if scenario == "unchanged regular file" {
+				if err != nil || commit == base || workflowTestGit(t, repo, "rev-parse", "HEAD") != commit {
+					t.Fatalf("valid unchanged output was not accepted: %s, %v", commit, err)
+				}
+				replay, err := integrateWorkflowBundle(context.Background(), repo, bundle, filepath.Join(t.TempDir(), "replay"), job, logger)
+				if err != nil || replay != commit {
+					t.Fatalf("lost response did not replay verified tree: %s, %v", replay, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "required regular file") {
+				t.Fatalf("integration accepted invalid required output %q: %v", required, err)
+			}
+			if workflowTestGit(t, repo, "rev-parse", "HEAD") != base {
+				t.Fatal("failed output validation advanced canonical HEAD")
+			}
+			if _, err := os.Stat(filepath.Join(repo, "issue-log.md")); !os.IsNotExist(err) {
+				t.Fatalf("failed integration left a canonical change: %v", err)
+			}
+		})
+	}
+}

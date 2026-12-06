@@ -2255,6 +2255,7 @@ func (h *Handler) ClaimTasksByRuntime(w http.ResponseWriter, r *http.Request) {
 		req.DaemonID,
 		authorized,
 		maxTasks,
+		requestHasClientCapability(r, protocol.DaemonCapabilityPublicationOutputChecksV1),
 	)
 	if err != nil {
 		slog.Warn("claim workflow integration jobs failed", append(logger.RequestAttrs(r), "error", err)...)
@@ -5109,7 +5110,8 @@ func (h *Handler) RenewWorkflowIntegrationLease(w http.ResponseWriter, r *http.R
 }
 
 type workflowIntegrationCompleteRequest struct {
-	CanonicalCommit string `json:"canonical_commit"`
+	CanonicalCommit     string   `json:"canonical_commit"`
+	VerifiedOutputPaths []string `json:"verified_output_paths"`
 }
 
 func (h *Handler) CompleteWorkflowIntegration(w http.ResponseWriter, r *http.Request) {
@@ -5129,6 +5131,7 @@ func (h *Handler) CompleteWorkflowIntegration(w http.ResponseWriter, r *http.Req
 		job.AttemptID,
 		job.ClaimEpoch,
 		req.CanonicalCommit,
+		req.VerifiedOutputPaths,
 	)
 	if err != nil {
 		writeError(w, http.StatusConflict, err.Error())
