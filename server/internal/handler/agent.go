@@ -426,9 +426,11 @@ type WorkflowIntegrationJobData struct {
 }
 
 type AgentTaskResponse struct {
-	StartClaimSupported      bool                   `json:"start_claim_supported,omitempty"`
-	CancelledByCommentChange bool                   `json:"cancelled_by_comment_change,omitempty"`
-	CancelledBy              *TaskCancellationActor `json:"cancelled_by,omitempty"`
+	ScholarGraphQuestion          *service.ScholarQuestionLocator `json:"scholar_graph_question,omitempty"`
+	ScholarQuestionEvidenceCommit string                          `json:"scholar_question_evidence_commit,omitempty"`
+	StartClaimSupported           bool                            `json:"start_claim_supported,omitempty"`
+	CancelledByCommentChange      bool                            `json:"cancelled_by_comment_change,omitempty"`
+	CancelledBy                   *TaskCancellationActor          `json:"cancelled_by,omitempty"`
 
 	ID                   string                 `json:"id"`
 	AgentID              string                 `json:"agent_id"`

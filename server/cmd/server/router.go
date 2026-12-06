@@ -1791,6 +1791,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Get("/runtime-profiles", h.ListRuntimeProfiles)
 					r.Get("/runtime-profiles/{profileId}", h.GetRuntimeProfile)
 					r.Get("/runtime-pools", h.ListRuntimePools)
+					r.Post("/question-tasks/{taskId}/attest", h.AttestScholarQuestion)
 					r.Get("/workflow-runs", h.ListWorkflowRuns)
 					r.Get("/workflow-runs/{runId}", h.GetWorkflowRun)
 					// The workspace MCP library — member-visible so an agent
@@ -1841,6 +1842,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Post("/workflow-runs/{runId}/resume", h.ResumeWorkflowRun)
 					r.Post("/workflow-runs/{runId}/cancel", h.CancelWorkflowRun)
 					r.Post("/workflow-runs/{runId}/nodes/{nodeId}/gate-complete", h.CompleteWorkflowGate)
+					r.Post("/workflow-runs/{runId}/nodes/{nodeId}/question-task", h.DispatchScholarQuestion)
 					r.Post("/workflow-runs/{runId}/nodes/{nodeId}/retry", h.RetryWorkflowNode)
 					r.Post("/workflow-runs/{runId}/nodes/{nodeId}/cancel", h.CancelWorkflowNode)
 					// Publishing. The author uploads an artifact bundle and we

@@ -3721,10 +3721,11 @@ func (s *TaskService) claimTask(ctx context.Context, agentID, runtimeID pgtype.U
 		t0 = time.Now()
 		reclaimCheckAfter = t0.Add(claimResponseRecoveryWindow + ReclaimCheckHintSafetyMargin)
 		task, err := qtx.ClaimAgentTask(ctx, db.ClaimAgentTaskParams{
-			AgentID:          agentID,
-			RuntimeID:        claimRuntimeID,
-			PrepareLeaseSecs: prepareLeaseDuration.Seconds(),
-			RuntimeStaleSecs: RuntimeClaimFreshnessSeconds,
+			AgentID:               agentID,
+			RuntimeID:             claimRuntimeID,
+			AllowScholarQuestions: scope.allowScholarQuestions,
+			PrepareLeaseSecs:      prepareLeaseDuration.Seconds(),
+			RuntimeStaleSecs:      RuntimeClaimFreshnessSeconds,
 		})
 		claimAgentMs = time.Since(t0).Milliseconds()
 		if err != nil {
@@ -3800,7 +3801,8 @@ func (s *TaskService) claimTask(ctx context.Context, agentID, runtimeID pgtype.U
 // without touching Postgres. The cache is invalidated synchronously on
 // every enqueue (notifyTaskAvailable), so a queued task becomes
 // claimable on the next call rather than waiting for the TTL.
-func (s *TaskService) ClaimTaskForRuntime(ctx context.Context, runtimeID pgtype.UUID) (*db.AgentTaskQueue, error) {
+func (s *TaskService) ClaimTaskForRuntime(ctx context.Context, runtimeID pgtype.UUID, capabilities ...bool) (*db.AgentTaskQueue, error) {
+	allowScholarQuestions := len(capabilities) > 0 && capabilities[0]
 	start := time.Now()
 	var (
 		outcome          = "no_task"
@@ -3839,10 +3841,11 @@ func (s *TaskService) ClaimTaskForRuntime(ctx context.Context, runtimeID pgtype.
 	if due := s.ReclaimCheck.DueRuntimeIDs(ctx, []string{runtimeKey}, checkStarted); len(due) > 0 {
 		reclaimCheckAfter := time.Now().Add(claimResponseRecoveryWindow + ReclaimCheckHintSafetyMargin)
 		stale, err := s.Queries.ReclaimStaleDispatchedTaskForRuntime(ctx, db.ReclaimStaleDispatchedTaskForRuntimeParams{
-			RuntimeID:         runtimeID,
-			ClaimRecoverySecs: claimResponseRecoveryWindow.Seconds(),
-			PrepareLeaseSecs:  prepareLeaseDuration.Seconds(),
-			RuntimeStaleSecs:  RuntimeClaimFreshnessSeconds,
+			RuntimeID:             runtimeID,
+			ClaimRecoverySecs:     claimResponseRecoveryWindow.Seconds(),
+			PrepareLeaseSecs:      prepareLeaseDuration.Seconds(),
+			RuntimeStaleSecs:      RuntimeClaimFreshnessSeconds,
+			AllowScholarQuestions: allowScholarQuestions,
 		})
 		if err == nil {
 			s.ReclaimCheck.MarkChecked(
@@ -3925,8 +3928,9 @@ func (s *TaskService) ClaimTaskForRuntime(ctx context.Context, runtimeID pgtype.
 		tried++
 
 		task, err := s.claimTask(ctx, candidate.AgentID, runtimeID, claimScope{
-			claimPath:  claimPathRuntime,
-			candidates: candidatesByAgent[agentKey],
+			claimPath:             claimPathRuntime,
+			candidates:            candidatesByAgent[agentKey],
+			allowScholarQuestions: allowScholarQuestions,
 		})
 		if err != nil {
 			loopMs = time.Since(loopStart).Milliseconds()
@@ -4119,7 +4123,8 @@ func (s *TaskService) RequeueTaskAfterClaimFailure(ctx context.Context, task db.
 // The returned slice contains both reclaimed and freshly-claimed tasks, each
 // already carrying its runtime_id so the daemon routes it to the matching
 // runtime locally.
-func (s *TaskService) ClaimTasksForRuntimes(ctx context.Context, runtimeIDs []pgtype.UUID, maxTasks int) ([]db.AgentTaskQueue, error) {
+func (s *TaskService) ClaimTasksForRuntimes(ctx context.Context, runtimeIDs []pgtype.UUID, maxTasks int, capabilities ...bool) ([]db.AgentTaskQueue, error) {
+	allowScholarQuestions := len(capabilities) > 0 && capabilities[0]
 	if len(runtimeIDs) == 0 || maxTasks <= 0 {
 		return nil, nil
 	}
@@ -4191,11 +4196,12 @@ func (s *TaskService) ClaimTasksForRuntimes(ctx context.Context, runtimeIDs []pg
 	if len(dueKeys) > 0 {
 		reclaimCheckAfter = time.Now().Add(claimResponseRecoveryWindow + ReclaimCheckHintSafetyMargin)
 		reclaimed, err = s.Queries.ReclaimStaleDispatchedTasksForRuntimes(ctx, db.ReclaimStaleDispatchedTasksForRuntimesParams{
-			RuntimeIds:        uniqueIDs,
-			ClaimRecoverySecs: claimResponseRecoveryWindow.Seconds(),
-			PrepareLeaseSecs:  prepareLeaseDuration.Seconds(),
-			RuntimeStaleSecs:  RuntimeClaimFreshnessSeconds,
-			MaxTasks:          int32(maxTasks),
+			RuntimeIds:            uniqueIDs,
+			ClaimRecoverySecs:     claimResponseRecoveryWindow.Seconds(),
+			PrepareLeaseSecs:      prepareLeaseDuration.Seconds(),
+			RuntimeStaleSecs:      RuntimeClaimFreshnessSeconds,
+			MaxTasks:              int32(maxTasks),
+			AllowScholarQuestions: allowScholarQuestions,
 		})
 		if err != nil {
 			s.recordClaimDecision(pgtype.UUID{}, pgtype.UUID{}, "error_reclaim_dispatched", claimScope{claimPath: claimPathBatch}, claimDecisionDetail{})
@@ -4309,8 +4315,9 @@ func (s *TaskService) ClaimTasksForRuntimes(ctx context.Context, runtimeIDs []pg
 		triedAgents[agentKey] = struct{}{}
 
 		task, err := s.claimTask(ctx, candidates[i].AgentID, candidates[i].RuntimeID, claimScope{
-			claimPath:  claimPathBatch,
-			candidates: candidatesByAgent[agentKey],
+			claimPath:             claimPathBatch,
+			candidates:            candidatesByAgent[agentKey],
+			allowScholarQuestions: allowScholarQuestions,
 		})
 		if err != nil {
 			// Each scoped claim commits in its own transaction, so earlier
@@ -4427,8 +4434,9 @@ func (s *TaskService) maybeLogClaimSlow(agentID pgtype.UUID, outcome string, sta
 // TaskStartCapabilities records the capabilities offered for this exact run.
 // Persist these in the same transaction as running, before cancellation can win.
 type TaskStartCapabilities struct {
-	Supplement     bool
-	ProcessCleanup bool
+	ScholarGraphQuestion bool
+	Supplement           bool
+	ProcessCleanup       bool
 }
 
 // StartTask transitions a dispatched task to running.
@@ -4445,6 +4453,9 @@ func (s *TaskService) StartTask(ctx context.Context, taskID pgtype.UUID, capabil
 		task, err = q.StartAgentTaskWithSupplement(ctx, db.StartAgentTaskWithSupplementParams{TaskID: taskID, EnableTaskSupplement: offered.Supplement, EnableProcessCleanup: offered.ProcessCleanup})
 		if err != nil {
 			return err
+		}
+		if IsScholarQuestionTask(task) {
+			return ErrScholarQuestionUnauthorized
 		}
 		if err := startWorkflowTask(ctx, q, task); err != nil {
 			return err
@@ -4498,12 +4509,16 @@ func (s *TaskService) StartTaskForClaim(ctx context.Context, claim db.LockAgentT
 		return nil, fmt.Errorf("lock task start claim: %w", err)
 	}
 	var change *qoderIssueChange
+	var offered TaskStartCapabilities
+	if len(capabilities) > 0 {
+		offered = capabilities[0]
+	}
+	question := IsScholarQuestionTask(task)
+	if question && (!offered.ScholarGraphQuestion || offered.Supplement) {
+		return nil, ErrScholarQuestionUnauthorized
+	}
 	replay := task.Status == "running"
 	if !replay {
-		var offered TaskStartCapabilities
-		if len(capabilities) > 0 {
-			offered = capabilities[0]
-		}
 		task, err = qtx.StartAgentTaskWithSupplement(ctx, db.StartAgentTaskWithSupplementParams{
 			TaskID:               task.ID,
 			EnableTaskSupplement: offered.Supplement,
@@ -4516,7 +4531,7 @@ func (s *TaskService) StartTaskForClaim(ctx context.Context, claim db.LockAgentT
 			return nil, fmt.Errorf("start claimed workflow task: %w", err)
 		}
 	}
-	if !replay {
+	if !replay && !question {
 		change, err = syncQoderIssue(ctx, qtx, task, false)
 		if err != nil {
 			return nil, err
@@ -4753,6 +4768,15 @@ func (s *TaskService) CompleteTaskWithTransition(ctx context.Context, taskID pgt
 				return fmt.Errorf("workflow task result must be submitted before completion, current attempt status is %q", attempt.Status)
 			}
 		}
+		if IsScholarQuestionTask(existing) {
+			// Native informational work never publishes its answer or a resume pointer.
+			t, err := qtx.CompleteAgentTask(ctx, db.CompleteAgentTaskParams{ID: taskID, Result: []byte("{}")})
+			task = t
+			if err != nil {
+				return err
+			}
+			return SettleTerminalTaskState(ctx, qtx, t)
+		}
 		t, err := qtx.CompleteAgentTask(ctx, db.CompleteAgentTaskParams{
 			ID:                    taskID,
 			Result:                result,
@@ -4870,7 +4894,7 @@ func (s *TaskService) CompleteTaskWithTransition(ctx context.Context, taskID pgt
 	// tasks, TriggerCommentID threads the fallback under the original comment;
 	// for assignment-triggered tasks it is NULL and the fallback is top-level.
 	// Chat tasks have no IssueID and are handled separately below.
-	if task.IssueID.Valid {
+	if task.IssueID.Valid && !IsScholarQuestionTask(task) {
 		suppressNoActionComment, err := HasSquadLeaderNoActionEvaluationForTask(ctx, s.Queries, task)
 		if err != nil {
 			slog.Warn("checking squad leader no_action evaluation failed",
@@ -5200,6 +5224,32 @@ func (s *TaskService) FailTaskWithTransition(ctx context.Context, taskID pgtype.
 	// is normalised too, and before the retry pre-compute below so the upgraded
 	// reason is what decides retry eligibility.
 	failureReason = taskfailure.NormalizeDaemonReason(failureReason, errMsg).String()
+
+	if parent, err := s.Queries.GetAgentTask(ctx, taskID); err == nil && IsScholarQuestionTask(parent) {
+		var failed db.AgentTaskQueue
+		err := s.runInTx(ctx, func(qtx *db.Queries) error {
+			var err error
+			failed, err = qtx.FailAgentTask(ctx, db.FailAgentTaskParams{
+				ID:            taskID,
+				Error:         pgtype.Text{String: "Scholar question delivery failed", Valid: true},
+				FailureReason: pgtype.Text{String: "agent_error", Valid: true},
+			})
+			if err != nil {
+				return err
+			}
+			return SettleTerminalTaskState(ctx, qtx, failed)
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			current, err := s.Queries.GetAgentTask(ctx, taskID)
+			return &current, false, err
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		s.ReconcileAgentStatus(ctx, failed.AgentID)
+		s.broadcastTaskEvent(ctx, protocol.EventTaskFailed, failed)
+		return &failed, true, nil
+	}
 
 	// Pre-compute the auto-retry so the retry child can be created inside the
 	// SAME transaction as the fail (MUL-4351). Doing it atomically closes the
@@ -5818,6 +5868,9 @@ func hasRunnableSuccessor(ctx context.Context, q *db.Queries, task db.AgentTaskQ
 // Autopilot tasks are NOT auto-retried here; the autopilot scheduler owns
 // its own re-run cadence and we don't want to double-fire it.
 func (s *TaskService) MaybeRetryFailedTask(ctx context.Context, parent db.AgentTaskQueue) (*db.AgentTaskQueue, error) {
+	if IsScholarQuestionTask(parent) {
+		return nil, nil
+	}
 	if parent.Status != "failed" {
 		return nil, nil
 	}
@@ -6080,6 +6133,9 @@ func (s *TaskService) RerunIssue(ctx context.Context, issueID pgtype.UUID, sourc
 		sourceTask, err := s.Queries.GetAgentTask(ctx, sourceTaskID)
 		if err != nil {
 			return nil, fmt.Errorf("load source task: %w", err)
+		}
+		if IsScholarQuestionTask(sourceTask) {
+			return nil, ErrScholarQuestionUnauthorized
 		}
 		if !sourceTask.IssueID.Valid || util.UUIDToString(sourceTask.IssueID) != util.UUIDToString(issueID) {
 			return nil, fmt.Errorf("source task does not belong to this issue")

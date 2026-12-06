@@ -759,6 +759,7 @@ WHERE id = (
     WHERE atq.agent_id = @agent_id
       AND atq.runtime_id = @runtime_id
       AND atq.status = 'queued'
+      AND (@allow_scholar_questions::boolean OR atq.trigger_evidence_kind IS DISTINCT FROM 'scholar_graph_question_v1')
       AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
       AND EXISTS (
           SELECT 1
@@ -874,6 +875,7 @@ WHERE id = (
     SELECT atq.id FROM agent_task_queue atq
     WHERE atq.runtime_id = $1
       AND atq.status = 'dispatched'
+      AND (@allow_scholar_questions::boolean OR atq.trigger_evidence_kind IS DISTINCT FROM 'scholar_graph_question_v1')
       AND atq.started_at IS NULL
       AND atq.dispatched_at < now() - make_interval(secs => @claim_recovery_secs::double precision)
       AND (atq.prepare_lease_expires_at IS NULL OR atq.prepare_lease_expires_at < now())
@@ -921,6 +923,7 @@ WITH candidates AS MATERIALIZED (
     SELECT atq.id FROM agent_task_queue atq
     WHERE atq.runtime_id = ANY(@runtime_ids::uuid[])
       AND atq.status = 'dispatched'
+      AND (@allow_scholar_questions::boolean OR atq.trigger_evidence_kind IS DISTINCT FROM 'scholar_graph_question_v1')
       AND atq.started_at IS NULL
       AND atq.dispatched_at < now() - make_interval(secs => @claim_recovery_secs::double precision)
       AND (atq.prepare_lease_expires_at IS NULL OR atq.prepare_lease_expires_at < now())
@@ -2721,3 +2724,21 @@ RETURNING *;
 
 -- name: GetCommentThreadRootID :one
 SELECT comment_thread_root_id(@comment_id::uuid)::uuid AS id;
+
+-- name: BindQueuedScholarQuestionEvidence :one
+-- Only the question enqueue transaction may set this immutable locator.
+-- A dispatched task can never claim or replace it through generic task context.
+UPDATE agent_task_queue
+SET context = COALESCE(context, '{}'::jsonb) || jsonb_build_object('scholar_graph_question_evidence', @evidence::jsonb)
+WHERE id = @id
+  AND trigger_evidence_kind = 'scholar_graph_question_v1'
+  AND trigger_evidence_ref_id = id
+  AND status = 'queued'
+  AND (context->'scholar_graph_question_evidence') IS NULL
+RETURNING *;
+
+-- name: LockScholarQuestionTask :one
+SELECT * FROM agent_task_queue
+WHERE id = $1
+  AND trigger_evidence_kind = 'scholar_graph_question_v1'
+FOR UPDATE;

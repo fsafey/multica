@@ -3,8 +3,10 @@ package protocol
 import "encoding/json"
 
 const (
-	DaemonCapabilitySkillBundlesV1      = "skill-bundles-v1"
-	DaemonCapabilityCoalescedCommentsV1 = "coalesced-comments-v1"
+	ScholarGraphQuestionTaskKind           = "scholar_graph_question_v1"
+	DaemonCapabilityScholarGraphQuestionV1 = "scholar-graph-question-v1"
+	DaemonCapabilitySkillBundlesV1         = "skill-bundles-v1"
+	DaemonCapabilityCoalescedCommentsV1    = "coalesced-comments-v1"
 	// DaemonCapabilityLocalWorktreeV1 advertises that the daemon implements
 	// worktree mode for local_directory resources (execution_mode=worktree).
 	//

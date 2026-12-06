@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"os"
 	"time"
+
+	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
 const (
-	ScholarQuestionTaskKind          = "scholar_graph_question_v1"
+	ScholarQuestionTaskKind          = protocol.ScholarGraphQuestionTaskKind
 	scholarQuestionAudience          = "multica.publication.workflow-question"
 	scholarQuestionLead              = "72009bfa-056c-4817-8db4-114763f7a959"
 	scholarQuestionReceiptDomain     = "multica.publication.workflow-question.receipt.v1\n"
