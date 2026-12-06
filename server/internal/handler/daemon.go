@@ -6354,6 +6354,11 @@ func (h *Handler) ReportTaskMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if service.IsScholarQuestionTask(task) {
+		writeError(w, http.StatusForbidden, "Scholar review questions do not publish a task transcript")
+		return
+	}
+
 	// Broadcast reach is deliberately unchanged: only issue- and chat-backed
 	// tasks streamed live messages before, and widening that to autopilot /
 	// quick-create tasks is a product decision, not part of this optimization.
