@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"path"
@@ -89,12 +90,30 @@ func validatePublicationGraph(spec WorkflowGraphSpec) error {
 
 func validatePublicationGraphOutputs(node WorkflowNodeSpec, step publicationWorkflowStep, book string) error {
 	var contract struct {
-		Command       []string `json:"command"`
-		AllowedPaths  []string `json:"allowed_paths"`
-		RequiredPaths []string `json:"required_paths"`
+		Operation      string   `json:"operation"`
+		TimeoutSeconds int32    `json:"timeout_seconds"`
+		WriteSet       []string `json:"write_set"`
+		Command        []string `json:"command"`
+		AllowedPaths   []string `json:"allowed_paths"`
+		RequiredPaths  []string `json:"required_paths"`
 	}
-	if err := json.Unmarshal(node.OutputContract, &contract); err != nil || len(contract.AllowedPaths) == 0 {
+	keys := []string{"allowed_paths", "required_paths", "write_set"}
+	if step.kind == "deterministic" {
+		keys = []string{"allowed_paths", "operation", "command", "timeout_seconds"}
+	}
+	if err := strictPublicationContractJSON(node.OutputContract, &contract, keys...); err != nil {
+		return fmt.Errorf("Publication node %q has an invalid output contract: %w", node.Key, err)
+	}
+	if len(contract.AllowedPaths) == 0 {
 		return fmt.Errorf("Publication node %q requires bounded output paths", node.Key)
+	}
+	if len(contract.WriteSet) != 0 && !slices.Equal(contract.AllowedPaths, contract.WriteSet) {
+		return fmt.Errorf("Publication node %q declares a conflicting write_set", node.Key)
+	}
+	for _, required := range contract.RequiredPaths {
+		if !slices.Contains(contract.AllowedPaths, required) {
+			return fmt.Errorf("Publication node %q requires output outside its allowed paths", node.Key)
+		}
 	}
 	prefix := "pipeline-output/" + node.PassageKey + "/"
 	finalPath := prefix + "10-final.md"
@@ -125,4 +144,28 @@ func validatePublicationGraphOutputs(node WorkflowNodeSpec, step publicationWork
 		}
 	}
 	return nil
+}
+
+// PostgreSQL JSONB sorts object keys and collapses exact duplicates. Go's
+// struct decoder also matches field names case-insensitively. Check the raw
+// keys before using any typed value that will later be read back from JSONB.
+func strictPublicationContractJSON(raw []byte, destination any, allowed ...string) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if first, err := decoder.Token(); err != nil || first != json.Delim('{') {
+		return fmt.Errorf("output contract must be a JSON object")
+	}
+	seen := make(map[string]bool, len(allowed))
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		if err != nil || !ok || !slices.Contains(allowed, key) || seen[key] {
+			return fmt.Errorf("invalid or duplicate output contract key %q", key)
+		}
+		seen[key] = true
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return err
+		}
+	}
+	return strictScholarGateJSON(raw, destination)
 }

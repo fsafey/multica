@@ -219,7 +219,7 @@ func validateScholarGateBinding(run db.WorkflowRun, node db.WorkflowNode, auth s
 		return fmt.Errorf("read Publication book identity: %w", err)
 	}
 	var contract scholarGateContract
-	if err := strictScholarGateJSON(node.OutputContract, &contract); err != nil {
+	if err := strictPublicationContractJSON(node.OutputContract, &contract, "operation", "gate", "reviewed_path"); err != nil {
 		return fmt.Errorf("read Scholar gate contract: %w", err)
 	}
 	if run.GraphKey != publicationGraphKey || run.GraphVersion != publicationGraphV3 ||
@@ -469,7 +469,7 @@ func validatePublicationGate(node WorkflowNodeSpec) error {
 		return fmt.Errorf("Publication human gate %q has an invalid stage or passage", node.Key)
 	}
 	var contract scholarGateContract
-	if err := strictScholarGateJSON(node.OutputContract, &contract); err != nil ||
+	if err := strictPublicationContractJSON(node.OutputContract, &contract, "operation", "gate", "reviewed_path"); err != nil ||
 		contract.Operation != scholarGateOperation || contract.Gate != node.NodeKey || contract.ReviewedPath != path {
 		return fmt.Errorf("Publication human gate %q requires %s and the exact reviewed path", node.Key, scholarGateOperation)
 	}
