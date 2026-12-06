@@ -344,6 +344,12 @@ func validateWorkflowGraph(spec WorkflowGraphSpec) error {
 		return errors.New("workflow graph must contain at least one node")
 	}
 
+	publication := isPublicationWorkflow(spec.ProjectID)
+	if publication && (util.UUIDToString(spec.WorkspaceID) != publicationWorkspaceID ||
+		spec.GraphKey != publicationGraphKey || spec.GraphVersion != publicationGraphV3) {
+		return errors.New("Publication requires the Scholar workflow graph version")
+	}
+
 	byKey := make(map[string]WorkflowNodeSpec, len(spec.Nodes))
 	inDegree := make(map[string]int, len(spec.Nodes))
 	successors := make(map[string][]string, len(spec.Nodes))
@@ -372,33 +378,39 @@ func validateWorkflowGraph(spec WorkflowGraphSpec) error {
 				if len(node.DependsOn) != 1 {
 					return fmt.Errorf("human gate workflow node %q requires exactly one dependency", key)
 				}
-				var contract humanGateWorkflowContract
-				if err := json.Unmarshal(jsonObjectOrEmpty(node.OutputContract), &contract); err != nil {
-					return fmt.Errorf("human gate workflow node %q has invalid output_contract: %w", key, err)
-				}
-				if contract.Operation != "comment_gate_v1" || strings.TrimSpace(contract.Gate) == "" {
-					return fmt.Errorf("human gate workflow node %q requires comment_gate_v1 and a gate name", key)
-				}
-				if strings.TrimSpace(contract.Controls["approved"]) == "" ||
-					strings.TrimSpace(contract.Controls["rejected"]) == "" {
-					return fmt.Errorf("human gate workflow node %q requires approved and rejected controls", key)
-				}
-				accepted := make(map[string]bool, len(contract.AcceptedVerdicts))
-				for _, verdict := range contract.AcceptedVerdicts {
-					if verdict != "approved" && verdict != "auto_promoted" {
-						return fmt.Errorf("human gate workflow node %q has unsupported accepted verdict %q", key, verdict)
+				if publication {
+					if err := validatePublicationGate(node); err != nil {
+						return err
 					}
-					accepted[verdict] = true
-				}
-				if !accepted["approved"] {
-					return fmt.Errorf("human gate workflow node %q must accept approved", key)
-				}
-				if accepted["auto_promoted"] {
-					if strings.TrimSpace(contract.Controls["auto_promoted"]) == "" {
-						return fmt.Errorf("human gate workflow node %q accepts auto_promoted without a control", key)
+				} else {
+					var contract humanGateWorkflowContract
+					if err := json.Unmarshal(jsonObjectOrEmpty(node.OutputContract), &contract); err != nil {
+						return fmt.Errorf("human gate workflow node %q has invalid output_contract: %w", key, err)
 					}
-					if _, err := uuid.Parse(strings.TrimSpace(contract.AutoPromoterAgentID)); err != nil {
-						return fmt.Errorf("human gate workflow node %q requires a valid auto_promoter_agent_id", key)
+					if contract.Operation != "comment_gate_v1" || strings.TrimSpace(contract.Gate) == "" {
+						return fmt.Errorf("human gate workflow node %q requires comment_gate_v1 and a gate name", key)
+					}
+					if strings.TrimSpace(contract.Controls["approved"]) == "" ||
+						strings.TrimSpace(contract.Controls["rejected"]) == "" {
+						return fmt.Errorf("human gate workflow node %q requires approved and rejected controls", key)
+					}
+					accepted := make(map[string]bool, len(contract.AcceptedVerdicts))
+					for _, verdict := range contract.AcceptedVerdicts {
+						if verdict != "approved" && verdict != "auto_promoted" {
+							return fmt.Errorf("human gate workflow node %q has unsupported accepted verdict %q", key, verdict)
+						}
+						accepted[verdict] = true
+					}
+					if !accepted["approved"] {
+						return fmt.Errorf("human gate workflow node %q must accept approved", key)
+					}
+					if accepted["auto_promoted"] {
+						if strings.TrimSpace(contract.Controls["auto_promoted"]) == "" {
+							return fmt.Errorf("human gate workflow node %q accepts auto_promoted without a control", key)
+						}
+						if _, err := uuid.Parse(strings.TrimSpace(contract.AutoPromoterAgentID)); err != nil {
+							return fmt.Errorf("human gate workflow node %q requires a valid auto_promoter_agent_id", key)
+						}
 					}
 				}
 			}
@@ -488,8 +500,12 @@ func validateWorkflowGraph(spec WorkflowGraphSpec) error {
 	imported := make(map[string]struct{}, len(spec.ImportedCheckpoints))
 	for _, checkpoint := range spec.ImportedCheckpoints {
 		key := strings.TrimSpace(checkpoint.NodeKey)
-		if _, exists := byKey[key]; !exists {
+		node, exists := byKey[key]
+		if !exists {
 			return fmt.Errorf("imported checkpoint references unknown workflow node %q", key)
+		}
+		if publication && node.ExecutorKind == "human_gate" {
+			return fmt.Errorf("imported Publication gate %q requires a Scholar decision", key)
 		}
 		if _, duplicate := imported[key]; duplicate {
 			return fmt.Errorf("duplicate imported checkpoint for workflow node %q", key)
@@ -1315,6 +1331,13 @@ func (s *WorkflowService) CompleteHumanGate(
 	verdict = strings.TrimSpace(strings.ToLower(verdict))
 	var gate db.WorkflowNode
 	err := s.runInTx(ctx, func(qtx *db.Queries) error {
+		run, err := qtx.GetWorkflowRunInWorkspace(ctx, db.GetWorkflowRunInWorkspaceParams{ID: runID, WorkspaceID: workspaceID})
+		if err != nil {
+			return fmt.Errorf("load workflow run: %w", err)
+		}
+		if isPublicationWorkflow(run.ProjectID) {
+			return errors.New("Publication gate requires a sealed Scholar decision")
+		}
 		current, err := qtx.GetWorkflowNode(ctx, nodeID)
 		if err != nil {
 			return fmt.Errorf("load workflow human gate: %w", err)
@@ -1421,6 +1444,9 @@ func (s *WorkflowService) PauseRun(
 ) (db.WorkflowRun, error) {
 	var run db.WorkflowRun
 	err := s.runInTx(ctx, func(qtx *db.Queries) error {
+		if err := qtx.AcquireWorkflowClaimLock(ctx); err != nil {
+			return fmt.Errorf("lock workflow run lifecycle: %w", err)
+		}
 		paused, err := qtx.PauseWorkflowRun(ctx, db.PauseWorkflowRunParams{
 			ID:          runID,
 			WorkspaceID: workspaceID,
@@ -1449,6 +1475,9 @@ func (s *WorkflowService) ResumeRun(
 ) (db.WorkflowRun, error) {
 	var run db.WorkflowRun
 	err := s.runInTx(ctx, func(qtx *db.Queries) error {
+		if err := qtx.AcquireWorkflowClaimLock(ctx); err != nil {
+			return fmt.Errorf("lock workflow run lifecycle: %w", err)
+		}
 		resumed, err := qtx.ResumeWorkflowRun(ctx, db.ResumeWorkflowRunParams{
 			ID:          runID,
 			WorkspaceID: workspaceID,

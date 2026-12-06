@@ -1,0 +1,25 @@
+{
+  "test_only": true,
+  "authorization": {
+    "payload": "eyJhY3Rvcl9raW5kIjoiaHVtYW4iLCJhcHBsaWNhdGlvbl9pZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwNiIsImF1ZGllbmNlIjoibXVsdGljYS5wdWJsaWNhdGlvbi53b3JrZmxvdy1nYXRlIiwiZGVjaXNpb25faWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDciLCJvcGVyYXRpb24iOiJzY2hvbGFyX2RlY2lzaW9uX2dhdGVfdjEiLCJwcm9wb3NhbF9pZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwOCIsInByb3Bvc2FsX3ZlcnNpb24iOjEsInJlYXNvbiI6IlJldmlld2VkIiwic2NoZW1hX3ZlcnNpb24iOjEsInRhcmdldCI6eyJib29rX3NsdWciOiJib29rIiwiY2xhaW1fZXBvY2giOjAsImdlbmVyYXRpb24iOjEsImlzc3VlX2lkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAzIiwibm9kZV9pZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwNSIsInBhc3NhZ2Vfa2V5IjoicGFzc2FnZSIsInByZWRlY2Vzc29yX2FydGlmYWN0X2RpZ2VzdCI6InNoYTI1NjpiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiIiwicHJlZGVjZXNzb3JfY29tbWl0IjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsInByb2plY3RfaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJyZXZpZXdlZF9wYXRoIjoicGlwZWxpbmUtb3V0cHV0L3Bhc3NhZ2UvMDktcHVibGljYXRpb24tZWRpdC5tZCIsInJ1bl9pZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwNCIsInN0YWdlIjoiMTAiLCJ3b3Jrc3BhY2VfaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEifSwidmVyZGljdCI6ImFwcHJvdmVkIn0",
+    "signature": "rKTmwHkNSq1OKjof3cFJX3rvedFslB1QGI3Tl9d24Sgkd2frAYd3bayE6wtB0RvpnzobVa5qgLAIEKpgGyOwBA"
+  },
+  "public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+  "receipt": {
+    "schema_version": 1,
+    "operation": "scholar_decision_gate_v1",
+    "application_id": "00000000-0000-4000-8000-000000000006",
+    "decision_id": "00000000-0000-4000-8000-000000000007",
+    "proposal_id": "00000000-0000-4000-8000-000000000008",
+    "run_id": "00000000-0000-4000-8000-000000000004",
+    "node_id": "00000000-0000-4000-8000-000000000005",
+    "generation": 1,
+    "claim_epoch": 0,
+    "predecessor_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "predecessor_artifact_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "attempt_id": "00000000-0000-4000-8000-000000000009",
+    "verdict": "approved",
+    "disposition": "released",
+    "receipt_digest": "sha256:e0dbac22b87a7bfe283aa4ef14fdceb3b5ce6d4806e31fde965a771d6c3cc2e1"
+  }
+}
