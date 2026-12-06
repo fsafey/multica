@@ -509,8 +509,13 @@ func validateWorkflowGraph(spec WorkflowGraphSpec) error {
 		if !exists {
 			return fmt.Errorf("imported checkpoint references unknown workflow node %q", key)
 		}
-		if publication && node.ExecutorKind == "human_gate" {
-			return fmt.Errorf("imported Publication gate %q requires a Scholar decision", key)
+		if publication {
+			switch node.NodeKey {
+			case "lead-preparation", "terminology-02":
+				// Only checkpoints before the first Scholar gate can lack gate ancestry.
+			default:
+				return fmt.Errorf("imported Publication checkpoint %q requires verified Scholar gate ancestry", key)
+			}
 		}
 		if _, duplicate := imported[key]; duplicate {
 			return fmt.Errorf("duplicate imported checkpoint for workflow node %q", key)

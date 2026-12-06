@@ -292,7 +292,7 @@ func TestPublicationWorkflowRejectsGateBypasses(t *testing.T) {
 		{"legacy authority", scholarGateOperation, func(spec *WorkflowGraphSpec, gate int) {
 			spec.Nodes[gate].OutputContract = json.RawMessage(`{"operation":"comment_gate_v1","gate":"gate-10"}`)
 		}},
-		{"imported verdict", "requires a Scholar decision", func(spec *WorkflowGraphSpec, gate int) {
+		{"imported verdict", "requires verified Scholar gate ancestry", func(spec *WorkflowGraphSpec, gate int) {
 			spec.ImportedCheckpoints = []WorkflowImportedCheckpointSpec{
 				{NodeKey: spec.Nodes[gate].Key, CanonicalCommit: "some-commit", ArtifactDigest: "some-digest"},
 			}
@@ -312,9 +312,14 @@ func TestPublicationWorkflowRejectsGateBypasses(t *testing.T) {
 				}
 			}
 		}},
-		{"imported final", "not dependency-closed", func(spec *WorkflowGraphSpec, _ int) {
+		{"imported final", "requires verified Scholar gate ancestry", func(spec *WorkflowGraphSpec, _ int) {
 			spec.ImportedCheckpoints = []WorkflowImportedCheckpointSpec{
 				{NodeKey: "passage:lead-10-finalize", CanonicalCommit: "some-commit", ArtifactDigest: "some-digest"},
+			}
+		}},
+		{"imported first successor", "requires verified Scholar gate ancestry", func(spec *WorkflowGraphSpec, _ int) {
+			spec.ImportedCheckpoints = []WorkflowImportedCheckpointSpec{
+				{NodeKey: "passage:translation-03-04", CanonicalCommit: "some-commit", ArtifactDigest: "some-digest"},
 			}
 		}},
 		{"pre-gate final write", "cannot write", func(spec *WorkflowGraphSpec, _ int) {
