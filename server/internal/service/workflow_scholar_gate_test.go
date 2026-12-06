@@ -258,10 +258,21 @@ func TestPublicationWorkflowRejectsLegacyGateAndImportedVerdict(t *testing.T) {
 
 // This test uses the existing workflow schema in the disposable service DB.
 func TestScholarGateRaceWithRunCancellation(t *testing.T) {
+	for _, scenario := range []string{"cancel-first", "held-first", "concurrent"} {
+		t.Run(scenario, func(t *testing.T) { verifyScholarGateCancellation(t, scenario) })
+	}
+}
+
+func verifyScholarGateCancellation(t *testing.T, scenario string) {
+	t.Helper()
 	pool := newTaskClaimRacePool(t)
 	ctx := context.Background()
 	actor := "00000000-0000-4000-8000-000000000010"
 	auth := scholarGateTestAuthorization()
+	if scenario == "held-first" {
+		reason := "Revise exact gate evidence."
+		auth.Verdict, auth.Reason = "changes_requested", &reason
+	}
 	publicKey, privateKey, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -334,24 +345,40 @@ func TestScholarGateRaceWithRunCancellation(t *testing.T) {
 		receipt ScholarGateReceipt
 		err     error
 	}
-	start := make(chan struct{})
-	cancellation := make(chan error, 1)
-	first := make(chan completion, 1)
-	go func() {
-		<-start
-		_, err := svc.CancelRun(ctx, workspaceID, runID, actor)
-		cancellation <- err
-	}()
-	go func() {
-		<-start
+	apply := func() completion {
 		receipt, err := svc.CompleteScholarGate(ctx, workspaceID, runID, gateID, actor, envelope)
-		first <- completion{receipt, err}
-	}()
-	close(start)
-	if err := <-cancellation; err != nil {
-		t.Fatalf("cancel run: %v", err)
+		return completion{receipt, err}
 	}
-	result := <-first
+	cancel := func() error {
+		_, err := svc.CancelRun(ctx, workspaceID, runID, actor)
+		return err
+	}
+	var result completion
+	var cancelErr error
+	switch scenario {
+	case "cancel-first":
+		cancelErr = cancel()
+		result = apply()
+		if result.receipt.Disposition != "aborted" {
+			t.Fatalf("unused cancelled target did not abort: %+v", result)
+		}
+	case "held-first":
+		result = apply()
+		cancelErr = cancel()
+		if result.receipt.Disposition != "held" {
+			t.Fatalf("negative verdict did not hold target: %+v", result)
+		}
+	default:
+		start := make(chan struct{})
+		cancellation, first := make(chan error, 1), make(chan completion, 1)
+		go func() { <-start; cancellation <- cancel() }()
+		go func() { <-start; first <- apply() }()
+		close(start)
+		cancelErr, result = <-cancellation, <-first
+	}
+	if cancelErr != nil {
+		t.Fatalf("cancel run: %v", cancelErr)
+	}
 	if result.err != nil {
 		t.Fatalf("apply or abort: %v", result.err)
 	}
@@ -374,9 +401,18 @@ func TestScholarGateRaceWithRunCancellation(t *testing.T) {
 		if accepted != 1 || events != 1 {
 			t.Fatalf("released gate has results=%d events=%d", accepted, events)
 		}
-	case "aborted":
+	case "aborted", "held":
 		if accepted != 0 || events != 0 {
-			t.Fatalf("aborted gate had effects: results=%d events=%d", accepted, events)
+			t.Fatalf("%s gate had effects: results=%d events=%d", replay.Disposition, accepted, events)
+		}
+		node, err := db.New(pool).GetWorkflowNode(ctx, gateID)
+		if err != nil || node.ClaimEpoch != *auth.Target.ClaimEpoch || node.State != "cancelled" {
+			t.Fatalf("terminal target discarded authorized epoch: %+v (%v)", node, err)
+		}
+		predecessor, err := db.New(pool).GetWorkflowHumanGateDependencyResult(ctx, gateID)
+		if err != nil || predecessor.CanonicalCommit != auth.Target.PredecessorCommit ||
+			predecessor.ArtifactDigest != auth.Target.PredecessorArtifactDigest {
+			t.Fatalf("cancellation discarded predecessor proof: %+v (%v)", predecessor, err)
 		}
 	default:
 		t.Fatalf("unexpected disposition: %s", replay.Disposition)
