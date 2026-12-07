@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -49,6 +50,42 @@ func TestScholarQuestionOutputLimitAppliesToProcessStreams(t *testing.T) {
 	reader := io.LimitReader(strings.NewReader(strings.Repeat("private", 12)), 84)
 	if _, err := io.Copy(output, reader); err == nil || output.buffer.Len() > 12 {
 		t.Fatal("a subprocess reader bypassed the question output bound")
+	}
+}
+
+func TestScholarQuestionProcessCredentialsAreSeparated(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "unrelated-github-key")
+	t.Setenv("HTTPS_PROXY", "http://unrelated-proxy")
+	runner := &scholarQuestionRunner{
+		uvPath: "/approved/uv", provider: "/approved/claude", providerKey: "real-provider-key",
+		producerKey: "scholar-machine-key", signingKey: "scholar-signing-key",
+	}
+	const relayURL = "http://127.0.0.1:1234"
+	const relayKey = "one-turn-relay-nonce"
+	ctx := context.Background()
+	broker := runner.brokerCommand(ctx, t.TempDir(), "http://localhost:8080", Task{AuthToken: "mat_scoped"}, "context")
+	model := runner.modelCommand(ctx, t.TempDir(), "claude-sonnet-5", relayURL, 1234, relayKey, nil)
+	credentialEnv := func(cmd *exec.Cmd) map[string]string {
+		credentials := make(map[string]string)
+		for _, entry := range cmd.Environ() {
+			name, value, _ := strings.Cut(entry, "=")
+			switch name {
+			case "GITHUB_TOKEN", "HTTPS_PROXY", "MULTICA_TOKEN", "HARNESS_PRODUCER_API_KEY", "HARNESS_INGEST_SIGNING_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL":
+				credentials[name] = value
+			}
+			if value == runner.providerKey {
+				t.Fatal("a child inherited the daemon's provider credential")
+			}
+		}
+		return credentials
+	}
+	if !maps.Equal(credentialEnv(broker), map[string]string{
+		"MULTICA_TOKEN": "mat_scoped", "HARNESS_PRODUCER_API_KEY": runner.producerKey, "HARNESS_INGEST_SIGNING_KEY": runner.signingKey,
+	}) {
+		t.Fatal("broker did not receive exactly its task and Scholar credentials")
+	}
+	if !maps.Equal(credentialEnv(model), map[string]string{"ANTHROPIC_API_KEY": relayKey, "ANTHROPIC_BASE_URL": relayURL}) {
+		t.Fatal("model did not receive exactly its loopback relay credential")
 	}
 }
 
@@ -184,11 +221,18 @@ func TestScholarQuestionQualifiedRunnerAnswersThroughPinnedPublicationAdapter(t 
 	loc := scholarQuestionLocator{"graph", questionID, taskID, issueID, taskID, scholarQuestionWorkspace}
 	locator, _ := json.Marshal(loc)
 	var starts, contextProofs, answerProofs, contextReads, answerWrites, generations, completions atomic.Int32
+	var holdProvider, taskCancelled, rejectStart atomic.Bool
+	providerPending := make(chan struct{}, 1)
+	providerStopped := make(chan struct{}, 1)
 	var savedAnswer string
 	var answerMu sync.Mutex
 	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
 		case "/api/daemon/tasks/" + taskID + "/start":
+			if rejectStart.Load() {
+				http.Error(w, "stale claim", http.StatusConflict)
+				return
+			}
 			starts.Add(1)
 			var start struct {
 				Capabilities []string `json:"capabilities"`
@@ -198,8 +242,14 @@ func TestScholarQuestionQualifiedRunnerAnswersThroughPinnedPublicationAdapter(t 
 				t.Errorf("bad restricted native start: %v", err)
 			}
 			fmt.Fprint(w, "{}")
+		case "/api/daemon/tasks/" + taskID + "/status":
+			if taskCancelled.Load() {
+				fmt.Fprint(w, `{"status":"cancelled"}`)
+			} else {
+				fmt.Fprint(w, `{"status":"running"}`)
+			}
 		case "/api/workspaces/" + scholarQuestionWorkspace + "/question-tasks/" + taskID + "/attest":
-			if req.Header.Get("Authorization") != "Bearer "+taskToken || starts.Load() != 1 {
+			if req.Header.Get("Authorization") != "Bearer "+taskToken || starts.Load() == 0 {
 				t.Error("attestation escaped its exact native claim")
 			}
 			var body map[string]any
@@ -297,6 +347,12 @@ func TestScholarQuestionQualifiedRunnerAnswersThroughPinnedPublicationAdapter(t 
 			}
 		}
 		generations.Add(1)
+		if holdProvider.Load() {
+			providerPending <- struct{}{}
+			<-req.Context().Done()
+			providerStopped <- struct{}{}
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		events := []string{
 			`{"type":"message_start","message":{"id":"msg_fixture","type":"message","role":"assistant","model":"claude-sonnet-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1}}}`,
@@ -350,5 +406,37 @@ func TestScholarQuestionQualifiedRunnerAnswersThroughPinnedPublicationAdapter(t 
 	got, err := os.ReadFile(reviewFile)
 	if err != nil || string(got) != dirty || workflowTestGit(t, repo, "rev-parse", "HEAD") != predecessor {
 		t.Fatal("restricted runner mutated the source checkout")
+	}
+
+	holdProvider.Store(true)
+	daemon.cancelPollInterval = 25 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		daemon.handleTask(ctx, task, 0)
+	}()
+	select {
+	case <-providerPending:
+		taskCancelled.Store(true)
+	case <-ctx.Done():
+		t.Fatal("second model turn never reached the provider")
+	}
+	select {
+	case <-providerStopped:
+	case <-ctx.Done():
+		t.Fatal("native task cancellation did not interrupt the provider request")
+	}
+	select {
+	case <-finished:
+	case <-ctx.Done():
+		t.Fatal("native question runner stayed active after cancellation")
+	}
+	rejectStart.Store(true)
+	daemon.handleTask(context.Background(), task, 0)
+	if starts.Load() != 2 || contextProofs.Load() != 2 || contextReads.Load() != 2 || generations.Load() != 2 ||
+		answerProofs.Load() != 1 || answerWrites.Load() != 2 || completions.Load() != 1 {
+		t.Fatal("the cancelled or stale native claim obtained a late answer or completion")
 	}
 }

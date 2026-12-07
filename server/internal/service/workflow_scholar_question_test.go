@@ -186,6 +186,10 @@ func TestScholarQuestionNativeTaskIsInformational(t *testing.T) {
 		ScholarQuestionAttestRequest{Action: "context"}); !errors.Is(err, ErrScholarQuestionObsolete) {
 		t.Fatalf("cancelled target obtained new context: %v", err)
 	}
+	if _, err := workflow.AttestScholarQuestion(ctx, ws, native.ID, auth.ApplicationID, scholarQuestionLead,
+		ScholarQuestionAttestRequest{Action: "answer", RequestID: proof.RequestID, AnswerDigest: proof.AnswerDigest}); !errors.Is(err, ErrScholarQuestionObsolete) {
+		t.Fatalf("cancelled target obtained late answer proof: %v", err)
+	}
 	obsolete, err := dispatch(true)
 	if err != nil || obsolete.TaskID == nil || *obsolete.TaskID != auth.ApplicationID ||
 		obsolete.DispatchedAt == nil || *obsolete.DispatchedAt != *receipt.DispatchedAt || obsolete.Disposition != "obsolete" {

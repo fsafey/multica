@@ -39,10 +39,11 @@ const (
 )
 
 var (
-	scholarQuestionSHA    = regexp.MustCompile(`^[a-f0-9]{40}$`)
-	scholarQuestionSHA256 = regexp.MustCompile(`^[a-f0-9]{64}$`)
-	scholarQuestionSlug   = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
-	scholarQuestionModel  = regexp.MustCompile(`^claude-[a-z0-9]+([.-][a-z0-9]+)*$`)
+	scholarQuestionSHA         = regexp.MustCompile(`^[a-f0-9]{40}$`)
+	scholarQuestionSHA256      = regexp.MustCompile(`^[a-f0-9]{64}$`)
+	scholarQuestionSlug        = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+	scholarQuestionModel       = regexp.MustCompile(`^claude-[a-z0-9]+([.-][a-z0-9]+)*$`)
+	errScholarQuestionInactive = errors.New("Scholar question task is no longer active")
 )
 
 // The daemon runs broker code from the reviewed release pin, never from the
@@ -439,6 +440,11 @@ func (d *Daemon) runScholarQuestion(ctx context.Context, task Task) {
 	} else {
 		failure = d.executeScholarQuestion(ctx, task)
 	}
+	if errors.Is(failure, errStartClaimRejected) || errors.Is(failure, errScholarQuestionInactive) {
+		// This delivery no longer owns terminal state. A task-ID-only callback
+		// could race a newer owner or overwrite the reason the server stopped it.
+		return
+	}
 	if failure == nil {
 		report.kind = terminalTaskReportComplete
 	} else if d.logger != nil {
@@ -468,6 +474,31 @@ func (d *Daemon) executeScholarQuestion(ctx context.Context, task Task) error {
 	}
 	conn, cancel := context.WithTimeout(ctx, scholarQuestionTimeout)
 	defer cancel()
+	if _, err := d.client.StartTask(conn, task, protocol.DaemonCapabilityScholarGraphQuestionV1); err != nil {
+		return errStartClaimRejected
+	}
+	pollInterval := d.cancelPollInterval
+	if pollInterval <= 0 {
+		pollInterval = 5 * time.Second
+	}
+	cancelled := d.watchTaskCancellation(conn, task.ID, pollInterval, d.logger.With("task_id", task.ID))
+	go func() {
+		select {
+		case <-cancelled:
+			cancel()
+		case <-conn.Done():
+		}
+	}()
+	err = d.answerScholarQuestion(conn, task, loc)
+	select {
+	case <-cancelled:
+		return errScholarQuestionInactive
+	default:
+		return err
+	}
+}
+
+func (d *Daemon) answerScholarQuestion(conn context.Context, task Task, loc scholarQuestionLocator) error {
 	brokerDir, err := privateQuestionDir()
 	if err != nil {
 		return errors.New("private Scholar adapter scratch is unavailable")
@@ -480,9 +511,6 @@ func (d *Daemon) executeScholarQuestion(ctx context.Context, task Task) error {
 	defer os.RemoveAll(modelDir)
 	if err := d.scholarQuestion.prepareBroker(conn, brokerDir); err != nil {
 		return err
-	}
-	if _, err := d.client.StartTask(conn, task, protocol.DaemonCapabilityScholarGraphQuestionV1); err != nil {
-		return errors.New("native Scholar question start was not confirmed")
 	}
 	return d.scholarQuestion.answer(conn, d.cfg.ServerBaseURL, task, loc, brokerDir, modelDir)
 }
