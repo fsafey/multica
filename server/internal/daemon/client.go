@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/multica-ai/multica/server/internal/workflowchecker"
 	"github.com/multica-ai/multica/server/pkg/agent"
 	"github.com/multica-ai/multica/server/pkg/executionevidence"
 	"github.com/multica-ai/multica/server/pkg/httptransport"
@@ -892,11 +893,23 @@ func (c *Client) RenewWorkflowIntegrationLease(ctx context.Context, eventID stri
 	return c.postJSON(ctx, fmt.Sprintf("/api/daemon/workflow-integrations/%s/lease", eventID), map[string]any{}, nil)
 }
 
-func (c *Client) CompleteWorkflowIntegration(ctx context.Context, eventID, canonicalCommit string, verifiedPaths []string) error {
+func (c *Client) WorkflowCheckerLease(ctx context.Context, eventID string) (int32, error) {
+	var response struct {
+		LeaseAttempt int32 `json:"lease_attempt"`
+	}
+	err := c.getJSON(ctx, fmt.Sprintf("/api/daemon/workflow-integrations/%s/checker-lease", eventID), &response)
+	return response.LeaseAttempt, err
+}
+
+func (c *Client) CompleteWorkflowIntegration(ctx context.Context, eventID, canonicalCommit string, verifiedPaths []string, report *workflowchecker.IntegrationReport) error {
 	return c.postJSONWithRetry(
 		ctx,
 		fmt.Sprintf("/api/daemon/workflow-integrations/%s/complete", eventID),
-		map[string]any{"canonical_commit": canonicalCommit, "verified_output_paths": verifiedPaths},
+		struct {
+			CanonicalCommit string                             `json:"canonical_commit"`
+			VerifiedPaths   []string                           `json:"verified_output_paths"`
+			CheckerReport   *workflowchecker.IntegrationReport `json:"checker_report,omitempty"`
+		}{canonicalCommit, verifiedPaths, report},
 		nil,
 		defaultTerminalRetrySchedule,
 	)

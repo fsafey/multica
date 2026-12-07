@@ -50,8 +50,8 @@ var (
 // predecessor that supplied evidence. Only the broker can read its task token
 // and Scholar credentials. The model process has its own empty sandbox.
 var scholarQuestionBrokerFiles = []string{
-	"harness.py", "question_jobs.py", "multica_comment.py", "occurrence_alignment.py",
-	"procedure_issue_log.py", "scoped_rulings.py", "ruling_jobs.py",
+	"harness.py", "question_jobs.py", "graph_checker.py", "graph_rebuild_jobs.py",
+	"multica_comment.py", "occurrence_alignment.py", "procedure_issue_log.py", "scoped_rulings.py", "ruling_jobs.py",
 }
 
 type scholarQuestionRunner struct {
