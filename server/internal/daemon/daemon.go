@@ -441,6 +441,7 @@ type repoCacheBackend interface {
 
 // Daemon is the local agent runtime that polls for and executes tasks.
 type Daemon struct {
+	scholarQuestion            *scholarQuestionRunner
 	cfg                        Config
 	client                     *Client
 	repoCache                  repoCacheBackend
@@ -780,7 +781,10 @@ func New(cfg Config, logger *slog.Logger) *Daemon {
 	// Tag every daemon HTTP request with the daemon's CLI version so the
 	// server can split logs/metrics by client version (parallel to the CLI).
 	client.SetVersion(cfg.CLIVersion)
+	questionRunner := configureScholarQuestionRunner(cfg, logger)
+	client.scholarQuestionReady = questionRunner != nil
 	d := &Daemon{
+		scholarQuestion:             questionRunner,
 		cfg:                         cfg,
 		client:                      client,
 		repoCache:                   repocache.New(cacheRoot, logger),
@@ -5889,17 +5893,7 @@ func (d *Daemon) watchTaskCancellation(ctx context.Context, taskID string, pollI
 
 func (d *Daemon) handleTask(ctx context.Context, task Task, slot int) {
 	if len(task.ScholarGraphQuestion) != 0 {
-		// This general runner supplies tool, session and checkout access. If
-		// capability negotiation ever hands it an informational task, refuse
-		// before resolving the runtime or reading any credential or evidence.
-		if err := d.reportTerminalTask(ctx, terminalTaskReport{
-			kind:          terminalTaskReportFail,
-			taskID:        task.ID,
-			errorMessage:  "qualified Scholar question runner is unavailable",
-			failureReason: taskfailure.ReasonInvalidTaskIdentity.String(),
-		}); err != nil {
-			d.logger.Error("report unqualified Scholar question task", "task_id", task.ID, "error", err)
-		}
+		d.runScholarQuestion(ctx, task)
 		return
 	}
 	d.mu.Lock()

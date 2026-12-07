@@ -42,16 +42,16 @@ func scholarQuestionTaskBinding(task db.AgentTaskQueue) (scholarQuestionTaskEvid
 	return stored.Evidence, nil
 }
 
-func ScholarQuestionClaimLocator(task db.AgentTaskQueue) (ScholarQuestionLocator, string, error) {
+func ScholarQuestionClaimLocator(task db.AgentTaskQueue) (ScholarQuestionLocator, string, string, error) {
 	evidence, err := scholarQuestionTaskBinding(task)
 	if err != nil {
-		return ScholarQuestionLocator{}, "", err
+		return ScholarQuestionLocator{}, "", "", err
 	}
 	return ScholarQuestionLocator{
 		Transport: "graph", QuestionID: evidence.QuestionID, ApplicationID: evidence.ApplicationID,
 		IssueID: evidence.Target.IssueID, TaskID: evidence.ApplicationID,
 		WorkspaceID: evidence.Target.WorkspaceID,
-	}, evidence.Target.PredecessorCommit, nil
+	}, evidence.Target.PredecessorCommit, evidence.Target.ReviewedPath, nil
 }
 
 func lockScholarQuestionTarget(ctx context.Context, q *db.Queries, target scholarGateTarget) error {

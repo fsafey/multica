@@ -148,8 +148,8 @@ func TestScholarQuestionNativeTaskIsInformational(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	locator, revision, err := ScholarQuestionClaimLocator(native)
-	if err != nil || locator.ApplicationID != auth.ApplicationID || revision != target.PredecessorCommit ||
+	locator, revision, reviewed, err := ScholarQuestionClaimLocator(native)
+	if err != nil || locator.ApplicationID != auth.ApplicationID || revision != target.PredecessorCommit || reviewed != target.ReviewedPath ||
 		native.WorkflowNodeID.Valid || native.WorkflowAttemptID.Valid || native.WorkflowClaimEpoch.Valid {
 		t.Fatalf("invalid informational claim: %+v (%v)", locator, err)
 	}

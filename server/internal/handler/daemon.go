@@ -2961,7 +2961,7 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 	// Build response with fresh agent data (name + skills + custom_env + custom_args).
 	resp = taskToResponse(*task, runtimeWorkspaceID)
 	if service.IsScholarQuestionTask(*task) {
-		locator, commit, err := service.ScholarQuestionClaimLocator(*task)
+		locator, commit, reviewed, err := service.ScholarQuestionClaimLocator(*task)
 		if err != nil || !requestHasClientCapability(r, protocol.DaemonCapabilityScholarGraphQuestionV1) ||
 			locator.WorkspaceID != runtimeWorkspaceID {
 			return resp, nil, nil, 0, 0, &claimBuildFailure{
@@ -2969,7 +2969,19 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 				message: "Scholar question requires its qualified informational runner",
 			}
 		}
+		lead, err := h.Queries.GetAgentInWorkspace(r.Context(), db.GetAgentInWorkspaceParams{
+			ID: task.AgentID, WorkspaceID: runtime.WorkspaceID,
+		})
+		if err != nil || !lead.Model.Valid || lead.Model.String == "" {
+			return resp, nil, nil, 0, 0, &claimBuildFailure{
+				outcome: "scholar_question_model", status: http.StatusConflict,
+				message: "Scholar question requires the configured Publication lead model",
+			}
+		}
+		resp.ProjectID = "06666d70-f023-48cc-80ad-c5ac35ececb2"
 		resp.ScholarGraphQuestion = &locator
+		resp.ScholarQuestionReviewedPath = reviewed
+		resp.ScholarQuestionModel = lead.Model.String
 		resp.ScholarQuestionEvidenceCommit = commit
 		if task.DispatchedAt.Valid {
 			dispatched := task.DispatchedAt.Time.UTC().Format(time.RFC3339Nano)

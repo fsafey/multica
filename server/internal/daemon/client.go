@@ -152,9 +152,10 @@ type Client struct {
 
 	// Identity headers sent on every request as X-Client-*. Populated by
 	// SetIdentity(); empty values are simply omitted.
-	platform string
-	version  string
-	os       string
+	platform             string
+	version              string
+	os                   string
+	scholarQuestionReady bool
 
 	workspaceMu                    sync.Mutex
 	workspaceETag                  string
@@ -234,7 +235,14 @@ func (c *Client) setIdentityHeaders(req *http.Request) {
 	if c.os != "" {
 		req.Header.Set("X-Client-OS", c.os)
 	}
-	req.Header.Set("X-Client-Capabilities", daemonHTTPClientCapabilities())
+	req.Header.Set("X-Client-Capabilities", c.withScholarQuestionCapability(daemonHTTPClientCapabilities()))
+}
+
+func (c *Client) withScholarQuestionCapability(capabilities string) string {
+	if c.scholarQuestionReady {
+		return capabilities + "," + protocol.DaemonCapabilityScholarGraphQuestionV1
+	}
+	return capabilities
 }
 
 // daemonClientCapabilities is the X-Client-Capabilities value the daemon
