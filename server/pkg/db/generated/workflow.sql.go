@@ -708,6 +708,9 @@ WITH candidate AS (
       AND o.event_type IN ('workflow.artifact_submitted', 'workflow.deterministic_ready')
       AND o.available_at <= now()
       AND wr.status = 'running'
+      AND ($3::boolean
+           OR wr.project_id <> '06666d70-f023-48cc-80ad-c5ac35ececb2'::uuid
+           OR wr.graph_version <> '3')
       AND rp.enabled = TRUE
       AND n.state = 'submitted'
       AND a.status = 'submitted'
@@ -782,8 +785,9 @@ JOIN workflow_run wr ON wr.id = n.run_id
 `
 
 type ClaimWorkflowIntegrationJobParams struct {
-	RuntimeIds []pgtype.UUID `json:"runtime_ids"`
-	DaemonID   pgtype.Text   `json:"daemon_id"`
+	RuntimeIds                   []pgtype.UUID `json:"runtime_ids"`
+	DaemonID                     pgtype.Text   `json:"daemon_id"`
+	AllowPublicationOutputChecks bool          `json:"allow_publication_output_checks"`
 }
 
 type ClaimWorkflowIntegrationJobRow struct {
@@ -821,7 +825,7 @@ type ClaimWorkflowIntegrationJobRow struct {
 }
 
 func (q *Queries) ClaimWorkflowIntegrationJob(ctx context.Context, arg ClaimWorkflowIntegrationJobParams) (ClaimWorkflowIntegrationJobRow, error) {
-	row := q.db.QueryRow(ctx, claimWorkflowIntegrationJob, arg.RuntimeIds, arg.DaemonID)
+	row := q.db.QueryRow(ctx, claimWorkflowIntegrationJob, arg.RuntimeIds, arg.DaemonID, arg.AllowPublicationOutputChecks)
 	var i ClaimWorkflowIntegrationJobRow
 	err := row.Scan(
 		&i.ID,

@@ -946,6 +946,9 @@ WITH candidate AS (
       AND o.event_type IN ('workflow.artifact_submitted', 'workflow.deterministic_ready')
       AND o.available_at <= now()
       AND wr.status = 'running'
+      AND (@allow_publication_output_checks::boolean
+           OR wr.project_id <> '06666d70-f023-48cc-80ad-c5ac35ececb2'::uuid
+           OR wr.graph_version <> '3')
       AND rp.enabled = TRUE
       AND n.state = 'submitted'
       AND a.status = 'submitted'

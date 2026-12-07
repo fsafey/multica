@@ -35,6 +35,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/runtimeapps"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/util"
+	"github.com/multica-ai/multica/server/internal/workflowchecker"
 	"github.com/multica-ai/multica/server/pkg/agent"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
@@ -2255,6 +2256,7 @@ func (h *Handler) ClaimTasksByRuntime(w http.ResponseWriter, r *http.Request) {
 		req.DaemonID,
 		authorized,
 		maxTasks,
+		requestHasClientCapability(r, protocol.DaemonCapabilityPublicationOutputChecksV1),
 	)
 	if err != nil {
 		slog.Warn("claim workflow integration jobs failed", append(logger.RequestAttrs(r), "error", err)...)
@@ -2321,7 +2323,7 @@ func (h *Handler) ClaimTasksByRuntime(w http.ResponseWriter, r *http.Request) {
 	remaining := remainingForTasks - len(workflowClaimed)
 	claimed := workflowClaimed
 	if remaining > 0 {
-		ordinary, claimErr := h.TaskService.ClaimTasksForRuntimes(r.Context(), authorized, remaining)
+		ordinary, claimErr := h.TaskService.ClaimTasksForRuntimes(r.Context(), authorized, remaining, requestHasClientCapability(r, protocol.DaemonCapabilityScholarGraphQuestionV1))
 		if claimErr != nil {
 			slog.Warn("claim tasks failed", append(logger.RequestAttrs(r), "error", claimErr)...)
 			writeError(w, http.StatusInternalServerError, "failed to claim tasks")
@@ -2959,6 +2961,36 @@ func claimResponseAgentIdentityMatches(resp AgentTaskResponse) bool {
 func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQueue, runtime db.AgentRuntime, runtimeID, runtimeWorkspaceID string) (resp AgentTaskResponse, deliveredCommentIDs []pgtype.UUID, issueSnapshot []byte, agentSkillCount, builtinSkillCount int, failure *claimBuildFailure) {
 	// Build response with fresh agent data (name + skills + custom_env + custom_args).
 	resp = taskToResponse(*task, runtimeWorkspaceID)
+	if service.IsScholarQuestionTask(*task) {
+		locator, commit, reviewed, err := service.ScholarQuestionClaimLocator(*task)
+		if err != nil || !requestHasClientCapability(r, protocol.DaemonCapabilityScholarGraphQuestionV1) ||
+			locator.WorkspaceID != runtimeWorkspaceID {
+			return resp, nil, nil, 0, 0, &claimBuildFailure{
+				outcome: "scholar_question_scope", status: http.StatusConflict,
+				message: "Scholar question requires its qualified informational runner",
+			}
+		}
+		lead, err := h.Queries.GetAgentInWorkspace(r.Context(), db.GetAgentInWorkspaceParams{
+			ID: task.AgentID, WorkspaceID: runtime.WorkspaceID,
+		})
+		if err != nil || !lead.Model.Valid || lead.Model.String == "" {
+			return resp, nil, nil, 0, 0, &claimBuildFailure{
+				outcome: "scholar_question_model", status: http.StatusConflict,
+				message: "Scholar question requires the configured Publication lead model",
+			}
+		}
+		resp.ProjectID = "06666d70-f023-48cc-80ad-c5ac35ececb2"
+		resp.ScholarGraphQuestion = &locator
+		resp.ScholarQuestionReviewedPath = reviewed
+		resp.ScholarQuestionModel = lead.Model.String
+		resp.ScholarQuestionEvidenceCommit = commit
+		if task.DispatchedAt.Valid {
+			dispatched := task.DispatchedAt.Time.UTC().Format(time.RFC3339Nano)
+			resp.DispatchedAt = &dispatched
+			resp.StartClaimSupported = true
+		}
+		return resp, nil, nil, 0, 0, nil
+	}
 	if task.WorkflowNodeID.Valid {
 		node, err := h.Queries.GetWorkflowNodeForTask(r.Context(), task.ID)
 		if err != nil {
@@ -4462,7 +4494,7 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 	authMs = time.Since(start).Milliseconds()
 
 	claimStart := time.Now()
-	task, err := h.TaskService.ClaimTaskForRuntime(r.Context(), parseUUID(runtimeID))
+	task, err := h.TaskService.ClaimTaskForRuntime(r.Context(), parseUUID(runtimeID), requestHasClientCapability(r, protocol.DaemonCapabilityScholarGraphQuestionV1))
 	claimMs = time.Since(claimStart).Milliseconds()
 	if err != nil {
 		outcome = "error_claim"
@@ -5091,18 +5123,42 @@ func (h *Handler) RenewWorkflowIntegrationLease(w http.ResponseWriter, r *http.R
 }
 
 type workflowIntegrationCompleteRequest struct {
-	CanonicalCommit string `json:"canonical_commit"`
+	CanonicalCommit     string                             `json:"canonical_commit"`
+	VerifiedOutputPaths []string                           `json:"verified_output_paths"`
+	CheckerReport       *workflowchecker.IntegrationReport `json:"checker_report,omitempty"`
 }
 
 func (h *Handler) CompleteWorkflowIntegration(w http.ResponseWriter, r *http.Request) {
-	job, ok := h.requireWorkflowIntegrationJob(w, r, chi.URLParam(r, "eventId"))
-	if !ok {
-		return
-	}
 	var req workflowIntegrationCompleteRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.CanonicalCommit) == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil || strings.TrimSpace(req.CanonicalCommit) == "" {
 		writeError(w, http.StatusBadRequest, "canonical_commit is required")
 		return
+	}
+	var job db.GetWorkflowIntegrationJobRow
+	var checker []service.WorkflowCheckerCompletion
+	if req.CheckerReport == nil {
+		var ok bool
+		job, ok = h.requireWorkflowIntegrationJob(w, r, chi.URLParam(r, "eventId"))
+		if !ok {
+			return
+		}
+	} else {
+		eventID, ok := parseUUIDOrBadRequest(w, chi.URLParam(r, "eventId"), "event_id")
+		if !ok {
+			return
+		}
+		var err error
+		job, err = h.Queries.GetWorkflowIntegrationJob(r.Context(), eventID)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "workflow integration job not found")
+			return
+		}
+		if !h.requireDaemonWorkspaceAccess(w, r, uuidToString(job.WorkspaceID)) {
+			return
+		}
+		checker = append(checker, service.WorkflowCheckerCompletion{
+			DaemonID: middleware.DaemonIDFromContext(r.Context()), Report: *req.CheckerReport,
+		})
 	}
 	result, err := h.WorkflowService.AcceptIntegratedResult(
 		r.Context(),
@@ -5111,6 +5167,8 @@ func (h *Handler) CompleteWorkflowIntegration(w http.ResponseWriter, r *http.Req
 		job.AttemptID,
 		job.ClaimEpoch,
 		req.CanonicalCommit,
+		req.VerifiedOutputPaths,
+		checker...,
 	)
 	if err != nil {
 		writeError(w, http.StatusConflict, err.Error())
@@ -5171,6 +5229,11 @@ func (h *Handler) StartTask(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	legacy := req.RuntimeID == "" && req.DispatchedAt == ""
+	if service.IsScholarQuestionTask(startTask) &&
+		(legacy || !slices.Contains(req.Capabilities, protocol.DaemonCapabilityScholarGraphQuestionV1)) {
+		writeError(w, http.StatusConflict, "Scholar question requires its qualified informational runner")
+		return
+	}
 	var claim db.LockAgentTaskStartClaimParams
 	if !legacy {
 		runtimeID, ok := parseUUIDOrBadRequest(w, req.RuntimeID, "runtime_id")
@@ -5221,8 +5284,9 @@ func (h *Handler) StartTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	offered := service.TaskStartCapabilities{
-		Supplement:     slices.Contains(req.Capabilities, protocol.DaemonCapabilityTaskSupplementV1),
-		ProcessCleanup: slices.Contains(req.Capabilities, protocol.DaemonCapabilityPiProcessCleanupV1),
+		ScholarGraphQuestion: slices.Contains(req.Capabilities, protocol.DaemonCapabilityScholarGraphQuestionV1),
+		Supplement:           slices.Contains(req.Capabilities, protocol.DaemonCapabilityTaskSupplementV1),
+		ProcessCleanup:       slices.Contains(req.Capabilities, protocol.DaemonCapabilityPiProcessCleanupV1),
 	}
 	var task *db.AgentTaskQueue
 	var err error
@@ -5495,14 +5559,18 @@ func (h *Handler) CompleteTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.emitIssueExecutedOnFirstCompletion(r, task)
+	if !service.IsScholarQuestionTask(*task) {
+		h.emitIssueExecutedOnFirstCompletion(r, task)
+	}
 
 	// MUL-4195: guarantee at-least-once processing. If a member posted a
 	// deliberate comment while this run was executing (or one was merged into
 	// it after its context was built), schedule a single follow-up so the
 	// input is not silently dropped. Agent replays are restricted to explicit
 	// mentions and recorded worker inputs; see reconcileCommentsOnCompletion.
-	h.reconcileCommentsOnCompletion(r.Context(), task)
+	if !service.IsScholarQuestionTask(*task) {
+		h.reconcileCommentsOnCompletion(r.Context(), task)
+	}
 	// The terminal transaction and completion reconciliation are committed.
 	// Wake the owning runtime now so queued work that was blocked by this
 	// task's agent capacity or serialization key is re-claimed immediately.
@@ -6320,6 +6388,11 @@ func (h *Handler) ReportTaskMessages(w http.ResponseWriter, r *http.Request) {
 	// the system (MUL-6523).
 	task, scope, ok := h.requireDaemonTaskAccessWithScope(w, r, taskID)
 	if !ok {
+		return
+	}
+
+	if service.IsScholarQuestionTask(task) {
+		writeError(w, http.StatusForbidden, "Scholar review questions do not publish a task transcript")
 		return
 	}
 

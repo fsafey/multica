@@ -441,6 +441,7 @@ type repoCacheBackend interface {
 
 // Daemon is the local agent runtime that polls for and executes tasks.
 type Daemon struct {
+	scholarQuestion            *scholarQuestionRunner
 	cfg                        Config
 	client                     *Client
 	repoCache                  repoCacheBackend
@@ -780,7 +781,10 @@ func New(cfg Config, logger *slog.Logger) *Daemon {
 	// Tag every daemon HTTP request with the daemon's CLI version so the
 	// server can split logs/metrics by client version (parallel to the CLI).
 	client.SetVersion(cfg.CLIVersion)
+	questionRunner := configureScholarQuestionRunner(cfg, logger)
+	client.scholarQuestionReady = questionRunner != nil
 	d := &Daemon{
+		scholarQuestion:             questionRunner,
 		cfg:                         cfg,
 		client:                      client,
 		repoCache:                   repocache.New(cacheRoot, logger),
@@ -5888,6 +5892,10 @@ func (d *Daemon) watchTaskCancellation(ctx context.Context, taskID string, pollI
 }
 
 func (d *Daemon) handleTask(ctx context.Context, task Task, slot int) {
+	if len(task.ScholarGraphQuestion) != 0 {
+		d.runScholarQuestion(ctx, task)
+		return
+	}
 	d.mu.Lock()
 	rt, tracked := d.runtimeIndex[task.RuntimeID]
 	d.mu.Unlock()
@@ -6500,8 +6508,9 @@ func appendTaskResultComment(comment, note string) string {
 }
 
 type workflowNodeOutputContract struct {
-	AllowedPaths []string `json:"allowed_paths"`
-	WriteSet     []string `json:"write_set"`
+	RequiredPaths []string `json:"required_paths"`
+	AllowedPaths  []string `json:"allowed_paths"`
+	WriteSet      []string `json:"write_set"`
 }
 
 type workflowBundleManifest struct {

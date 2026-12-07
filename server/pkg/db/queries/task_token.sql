@@ -4,8 +4,10 @@ VALUES ($1, $2, $3, $4, $5, $6, COALESCE(sqlc.narg('id')::uuid, gen_random_uuid(
 RETURNING *;
 
 -- name: GetTaskTokenByHash :one
-SELECT * FROM task_token
-WHERE token_hash = $1 AND expires_at > now();
+SELECT token.*, task.trigger_evidence_kind
+FROM task_token token
+JOIN agent_task_queue task ON task.id = token.task_id
+WHERE token.token_hash = $1 AND token.expires_at > now();
 
 -- name: DeleteTaskTokensByTask :exec
 DELETE FROM task_token WHERE task_id = $1;

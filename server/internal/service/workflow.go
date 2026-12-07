@@ -344,6 +344,12 @@ func validateWorkflowGraph(spec WorkflowGraphSpec) error {
 		return errors.New("workflow graph must contain at least one node")
 	}
 
+	publication := isPublicationWorkflow(spec.ProjectID)
+	if publication && (util.UUIDToString(spec.WorkspaceID) != publicationWorkspaceID ||
+		spec.GraphKey != publicationGraphKey || spec.GraphVersion != publicationGraphV3) {
+		return errors.New("Publication requires the Scholar workflow graph version")
+	}
+
 	byKey := make(map[string]WorkflowNodeSpec, len(spec.Nodes))
 	inDegree := make(map[string]int, len(spec.Nodes))
 	successors := make(map[string][]string, len(spec.Nodes))
@@ -372,33 +378,39 @@ func validateWorkflowGraph(spec WorkflowGraphSpec) error {
 				if len(node.DependsOn) != 1 {
 					return fmt.Errorf("human gate workflow node %q requires exactly one dependency", key)
 				}
-				var contract humanGateWorkflowContract
-				if err := json.Unmarshal(jsonObjectOrEmpty(node.OutputContract), &contract); err != nil {
-					return fmt.Errorf("human gate workflow node %q has invalid output_contract: %w", key, err)
-				}
-				if contract.Operation != "comment_gate_v1" || strings.TrimSpace(contract.Gate) == "" {
-					return fmt.Errorf("human gate workflow node %q requires comment_gate_v1 and a gate name", key)
-				}
-				if strings.TrimSpace(contract.Controls["approved"]) == "" ||
-					strings.TrimSpace(contract.Controls["rejected"]) == "" {
-					return fmt.Errorf("human gate workflow node %q requires approved and rejected controls", key)
-				}
-				accepted := make(map[string]bool, len(contract.AcceptedVerdicts))
-				for _, verdict := range contract.AcceptedVerdicts {
-					if verdict != "approved" && verdict != "auto_promoted" {
-						return fmt.Errorf("human gate workflow node %q has unsupported accepted verdict %q", key, verdict)
+				if publication {
+					if err := validatePublicationGate(node); err != nil {
+						return err
 					}
-					accepted[verdict] = true
-				}
-				if !accepted["approved"] {
-					return fmt.Errorf("human gate workflow node %q must accept approved", key)
-				}
-				if accepted["auto_promoted"] {
-					if strings.TrimSpace(contract.Controls["auto_promoted"]) == "" {
-						return fmt.Errorf("human gate workflow node %q accepts auto_promoted without a control", key)
+				} else {
+					var contract humanGateWorkflowContract
+					if err := json.Unmarshal(jsonObjectOrEmpty(node.OutputContract), &contract); err != nil {
+						return fmt.Errorf("human gate workflow node %q has invalid output_contract: %w", key, err)
 					}
-					if _, err := uuid.Parse(strings.TrimSpace(contract.AutoPromoterAgentID)); err != nil {
-						return fmt.Errorf("human gate workflow node %q requires a valid auto_promoter_agent_id", key)
+					if contract.Operation != "comment_gate_v1" || strings.TrimSpace(contract.Gate) == "" {
+						return fmt.Errorf("human gate workflow node %q requires comment_gate_v1 and a gate name", key)
+					}
+					if strings.TrimSpace(contract.Controls["approved"]) == "" ||
+						strings.TrimSpace(contract.Controls["rejected"]) == "" {
+						return fmt.Errorf("human gate workflow node %q requires approved and rejected controls", key)
+					}
+					accepted := make(map[string]bool, len(contract.AcceptedVerdicts))
+					for _, verdict := range contract.AcceptedVerdicts {
+						if verdict != "approved" && verdict != "auto_promoted" {
+							return fmt.Errorf("human gate workflow node %q has unsupported accepted verdict %q", key, verdict)
+						}
+						accepted[verdict] = true
+					}
+					if !accepted["approved"] {
+						return fmt.Errorf("human gate workflow node %q must accept approved", key)
+					}
+					if accepted["auto_promoted"] {
+						if strings.TrimSpace(contract.Controls["auto_promoted"]) == "" {
+							return fmt.Errorf("human gate workflow node %q accepts auto_promoted without a control", key)
+						}
+						if _, err := uuid.Parse(strings.TrimSpace(contract.AutoPromoterAgentID)); err != nil {
+							return fmt.Errorf("human gate workflow node %q requires a valid auto_promoter_agent_id", key)
+						}
 					}
 				}
 			}
@@ -485,11 +497,20 @@ func validateWorkflowGraph(spec WorkflowGraphSpec) error {
 	if hasDeterministicNode && !spec.IntegrationPoolID.Valid {
 		return errors.New("workflow graph with deterministic nodes requires integration_pool_id")
 	}
+	if publication {
+		if err := validatePublicationGraph(spec); err != nil {
+			return err
+		}
+	}
 	imported := make(map[string]struct{}, len(spec.ImportedCheckpoints))
 	for _, checkpoint := range spec.ImportedCheckpoints {
 		key := strings.TrimSpace(checkpoint.NodeKey)
-		if _, exists := byKey[key]; !exists {
+		_, exists := byKey[key]
+		if !exists {
 			return fmt.Errorf("imported checkpoint references unknown workflow node %q", key)
+		}
+		if publication {
+			return fmt.Errorf("imported Publication checkpoint %q requires verified checkpoint provenance", key)
 		}
 		if _, duplicate := imported[key]; duplicate {
 			return fmt.Errorf("duplicate imported checkpoint for workflow node %q", key)
@@ -554,6 +575,9 @@ func (s *WorkflowService) CreateWorkflowRun(ctx context.Context, spec WorkflowGr
 		if !sameUUID(issue.ProjectID, spec.ProjectID) {
 			return db.WorkflowRun{}, fmt.Errorf("issue for node %q does not belong to the workflow project", node.Key)
 		}
+		if isPublicationWorkflow(spec.ProjectID) && !sameUUID(issue.ParentIssueID, spec.AnchorIssueID) {
+			return db.WorkflowRun{}, fmt.Errorf("Publication passage issue for node %q is not a child of the anchor", node.Key)
+		}
 		if node.ExecutorKind == "agent" {
 			agent, err := s.Queries.GetAgent(ctx, node.AgentID)
 			if err != nil {
@@ -592,164 +616,184 @@ func (s *WorkflowService) CreateWorkflowRun(ctx context.Context, spec WorkflowGr
 		}
 	}
 
+	if isPublicationWorkflow(spec.ProjectID) {
+		book, err := publicationGraphBook(spec)
+		if err != nil {
+			return db.WorkflowRun{}, err
+		}
+		// Persist the canonical representation built by the same checker used
+		// during admission. Keep the caller's submitted node slice unchanged.
+		spec.Nodes = append([]WorkflowNodeSpec(nil), spec.Nodes...)
+		for index, node := range spec.Nodes {
+			contract, err := canonicalPublicationContract(node, book)
+			if err != nil {
+				return db.WorkflowRun{}, err
+			}
+			spec.Nodes[index].OutputContract = contract
+		}
+	}
+
 	var run db.WorkflowRun
 	err = s.runInTx(ctx, func(qtx *db.Queries) error {
-		created, err := qtx.CreateWorkflowRun(ctx, db.CreateWorkflowRunParams{
-			WorkspaceID:       spec.WorkspaceID,
-			ProjectID:         spec.ProjectID,
-			AnchorIssueID:     spec.AnchorIssueID,
-			GraphKey:          strings.TrimSpace(spec.GraphKey),
-			GraphVersion:      strings.TrimSpace(spec.GraphVersion),
-			Status:            "running",
-			IntegrationPoolID: spec.IntegrationPoolID,
-			WipLimit:          spec.WIPLimit,
-			HumanGateLimit:    spec.HumanGateLimit,
-			InputDigest:       optionalText(spec.InputDigest),
-			LawDigest:         optionalText(spec.LawDigest),
-			Metadata:          jsonObjectOrEmpty(spec.Metadata),
-			CreatedBy:         spec.CreatedBy,
-		})
-		if err != nil {
-			return fmt.Errorf("create workflow run: %w", err)
-		}
-		run = created
+		var createErr error
+		run, createErr = createWorkflowRunLocked(ctx, qtx, spec)
+		return createErr
+	})
+	return run, err
+}
 
-		nodeIDs := make(map[string]pgtype.UUID, len(spec.Nodes))
-		now := time.Now()
-		for _, nodeSpec := range spec.Nodes {
-			state := "pending"
-			var readyAt pgtype.Timestamptz
-			var stealableAt pgtype.Timestamptz
-			if len(nodeSpec.DependsOn) == 0 {
-				if nodeSpec.ExecutorKind == "human_gate" {
-					state = "waiting_human"
-				} else if nodeSpec.ExecutorKind == "deterministic" {
-					state = "ready"
-					readyAt = pgtype.Timestamptz{Time: now, Valid: true}
-				} else {
-					state = "ready"
-					readyAt = pgtype.Timestamptz{Time: now, Valid: true}
-					pool, err := qtx.GetRuntimePool(ctx, nodeSpec.RuntimePoolID)
-					if err != nil {
-						return fmt.Errorf("reload runtime pool for root node %q: %w", nodeSpec.Key, err)
-					}
-					stealableAt = pgtype.Timestamptz{
-						Time:  now.Add(time.Duration(pool.AffinityGraceSeconds) * time.Second),
-						Valid: true,
-					}
-				}
-			}
-			maxAttempts := nodeSpec.MaxAttempts
-			if maxAttempts < 1 {
-				maxAttempts = 3
-			}
-			outputContract := jsonObjectOrEmpty(nodeSpec.OutputContract)
-			node, err := qtx.CreateWorkflowNode(ctx, db.CreateWorkflowNodeParams{
-				RunID:             created.ID,
-				IssueID:           nodeSpec.IssueID,
-				PassageKey:        strings.TrimSpace(nodeSpec.PassageKey),
-				NodeKey:           strings.TrimSpace(nodeSpec.NodeKey),
-				Generation:        1,
-				ExecutorKind:      nodeSpec.ExecutorKind,
-				AgentID:           nodeSpec.AgentID,
-				RuntimePoolID:     nodeSpec.RuntimePoolID,
-				State:             state,
-				Priority:          nodeSpec.Priority,
-				PreferredDaemonID: optionalText(nodeSpec.PreferredDaemonID),
-				StealableAt:       stealableAt,
-				InputDigest:       optionalText(nodeSpec.InputDigest),
-				LawDigest:         optionalText(nodeSpec.LawDigest),
-				OutputContract:    outputContract,
-				MaxAttempts:       maxAttempts,
-				ReadyAt:           readyAt,
-			})
-			if err != nil {
-				return fmt.Errorf("create workflow node %q: %w", nodeSpec.Key, err)
-			}
-			nodeIDs[nodeSpec.Key] = node.ID
-			for _, resourceSpec := range nodeSpec.Resources {
-				mode := resourceSpec.Mode
-				if mode == "" {
-					mode = "exclusive"
-				}
-				if _, err := qtx.CreateWorkflowNodeResource(ctx, db.CreateWorkflowNodeResourceParams{
-					NodeID:      node.ID,
-					ResourceKey: strings.TrimSpace(resourceSpec.Key),
-					Mode:        mode,
-				}); err != nil {
-					return fmt.Errorf("create resource for workflow node %q: %w", nodeSpec.Key, err)
-				}
-			}
-		}
-		for _, nodeSpec := range spec.Nodes {
-			nodeID := nodeIDs[nodeSpec.Key]
-			for _, dependency := range nodeSpec.DependsOn {
-				if _, err := qtx.CreateWorkflowNodeDependency(ctx, db.CreateWorkflowNodeDependencyParams{
-					NodeID:          nodeID,
-					DependsOnNodeID: nodeIDs[dependency],
-				}); err != nil {
-					return fmt.Errorf("create dependency for workflow node %q: %w", nodeSpec.Key, err)
-				}
-			}
-		}
-		for _, checkpoint := range spec.ImportedCheckpoints {
-			nodeSpec := byKeyForWorkflowSpec(spec.Nodes, checkpoint.NodeKey)
-			active, err := qtx.HasActiveTaskForIssue(ctx, nodeSpec.IssueID)
-			if err != nil {
-				return fmt.Errorf("check active task before importing workflow checkpoint %q: %w", checkpoint.NodeKey, err)
-			}
-			if active {
-				return fmt.Errorf("cannot import workflow checkpoint %q while its issue has an active task", checkpoint.NodeKey)
-			}
-			nodeID := nodeIDs[checkpoint.NodeKey]
-			attemptID := newWorkflowUUID()
-			manifest := jsonObjectOrEmpty(checkpoint.Manifest)
-			if _, err := qtx.CreateImportedWorkflowNodeAttempt(ctx, db.CreateImportedWorkflowNodeAttemptParams{
-				ID:              attemptID,
-				NodeID:          nodeID,
-				ClaimEpoch:      1,
-				CanonicalCommit: optionalText(checkpoint.CanonicalCommit),
-				ArtifactDigest:  optionalText(checkpoint.ArtifactDigest),
-				Manifest:        manifest,
-			}); err != nil {
-				return fmt.Errorf("create imported workflow attempt %q: %w", checkpoint.NodeKey, err)
-			}
-			if _, err := qtx.CompleteImportedWorkflowNode(ctx, db.CompleteImportedWorkflowNodeParams{
-				ClaimEpoch: 1,
-				AttemptID:  attemptID,
-				NodeID:     nodeID,
-			}); err != nil {
-				return fmt.Errorf("complete imported workflow node %q: %w", checkpoint.NodeKey, err)
-			}
-			if _, err := qtx.CreateImportedWorkflowNodeResult(ctx, db.CreateImportedWorkflowNodeResultParams{
-				AttemptID:       attemptID,
-				ClaimEpoch:      1,
-				CanonicalCommit: strings.TrimSpace(checkpoint.CanonicalCommit),
-				ArtifactDigest:  strings.TrimSpace(checkpoint.ArtifactDigest),
-				Manifest:        manifest,
-				NodeID:          nodeID,
-			}); err != nil {
-				return fmt.Errorf("create imported workflow result %q: %w", checkpoint.NodeKey, err)
-			}
-		}
-		for _, checkpoint := range spec.ImportedCheckpoints {
-			successors, err := qtx.ReleaseReadyWorkflowSuccessors(ctx, nodeIDs[checkpoint.NodeKey])
-			if err != nil {
-				return fmt.Errorf("release successors after imported checkpoint %q: %w", checkpoint.NodeKey, err)
-			}
-			if err := resolveWorkflowSuccessorInputDigests(ctx, qtx, successors); err != nil {
-				return fmt.Errorf("resolve successors after imported checkpoint %q: %w", checkpoint.NodeKey, err)
-			}
-		}
-		if err := completeWorkflowRunIfTerminal(ctx, qtx, created.ID); err != nil {
-			return fmt.Errorf("complete fully imported workflow run: %w", err)
-		}
-		return nil
+// createWorkflowRunLocked persists an admitted spec under its owner's transaction.
+func createWorkflowRunLocked(ctx context.Context, qtx *db.Queries, spec WorkflowGraphSpec) (db.WorkflowRun, error) {
+	created, err := qtx.CreateWorkflowRun(ctx, db.CreateWorkflowRunParams{
+		WorkspaceID:       spec.WorkspaceID,
+		ProjectID:         spec.ProjectID,
+		AnchorIssueID:     spec.AnchorIssueID,
+		GraphKey:          strings.TrimSpace(spec.GraphKey),
+		GraphVersion:      strings.TrimSpace(spec.GraphVersion),
+		Status:            "running",
+		IntegrationPoolID: spec.IntegrationPoolID,
+		WipLimit:          spec.WIPLimit,
+		HumanGateLimit:    spec.HumanGateLimit,
+		InputDigest:       optionalText(spec.InputDigest),
+		LawDigest:         optionalText(spec.LawDigest),
+		Metadata:          jsonObjectOrEmpty(spec.Metadata),
+		CreatedBy:         spec.CreatedBy,
 	})
 	if err != nil {
-		return db.WorkflowRun{}, err
+		return db.WorkflowRun{}, fmt.Errorf("create workflow run: %w", err)
 	}
-	return run, nil
+
+	nodeIDs := make(map[string]pgtype.UUID, len(spec.Nodes))
+	now := time.Now()
+	for _, nodeSpec := range spec.Nodes {
+		state := "pending"
+		var readyAt pgtype.Timestamptz
+		var stealableAt pgtype.Timestamptz
+		if len(nodeSpec.DependsOn) == 0 {
+			if nodeSpec.ExecutorKind == "human_gate" {
+				state = "waiting_human"
+			} else if nodeSpec.ExecutorKind == "deterministic" {
+				state = "ready"
+				readyAt = pgtype.Timestamptz{Time: now, Valid: true}
+			} else {
+				state = "ready"
+				readyAt = pgtype.Timestamptz{Time: now, Valid: true}
+				pool, err := qtx.GetRuntimePool(ctx, nodeSpec.RuntimePoolID)
+				if err != nil {
+					return db.WorkflowRun{}, fmt.Errorf("reload runtime pool for root node %q: %w", nodeSpec.Key, err)
+				}
+				stealableAt = pgtype.Timestamptz{
+					Time:  now.Add(time.Duration(pool.AffinityGraceSeconds) * time.Second),
+					Valid: true,
+				}
+			}
+		}
+		maxAttempts := nodeSpec.MaxAttempts
+		if maxAttempts < 1 {
+			maxAttempts = 3
+		}
+		outputContract := jsonObjectOrEmpty(nodeSpec.OutputContract)
+		node, err := qtx.CreateWorkflowNode(ctx, db.CreateWorkflowNodeParams{
+			RunID:             created.ID,
+			IssueID:           nodeSpec.IssueID,
+			PassageKey:        strings.TrimSpace(nodeSpec.PassageKey),
+			NodeKey:           strings.TrimSpace(nodeSpec.NodeKey),
+			Generation:        1,
+			ExecutorKind:      nodeSpec.ExecutorKind,
+			AgentID:           nodeSpec.AgentID,
+			RuntimePoolID:     nodeSpec.RuntimePoolID,
+			State:             state,
+			Priority:          nodeSpec.Priority,
+			PreferredDaemonID: optionalText(nodeSpec.PreferredDaemonID),
+			StealableAt:       stealableAt,
+			InputDigest:       optionalText(nodeSpec.InputDigest),
+			LawDigest:         optionalText(nodeSpec.LawDigest),
+			OutputContract:    outputContract,
+			MaxAttempts:       maxAttempts,
+			ReadyAt:           readyAt,
+		})
+		if err != nil {
+			return db.WorkflowRun{}, fmt.Errorf("create workflow node %q: %w", nodeSpec.Key, err)
+		}
+		nodeIDs[nodeSpec.Key] = node.ID
+		for _, resourceSpec := range nodeSpec.Resources {
+			mode := resourceSpec.Mode
+			if mode == "" {
+				mode = "exclusive"
+			}
+			if _, err := qtx.CreateWorkflowNodeResource(ctx, db.CreateWorkflowNodeResourceParams{
+				NodeID:      node.ID,
+				ResourceKey: strings.TrimSpace(resourceSpec.Key),
+				Mode:        mode,
+			}); err != nil {
+				return db.WorkflowRun{}, fmt.Errorf("create resource for workflow node %q: %w", nodeSpec.Key, err)
+			}
+		}
+	}
+	for _, nodeSpec := range spec.Nodes {
+		nodeID := nodeIDs[nodeSpec.Key]
+		for _, dependency := range nodeSpec.DependsOn {
+			if _, err := qtx.CreateWorkflowNodeDependency(ctx, db.CreateWorkflowNodeDependencyParams{
+				NodeID:          nodeID,
+				DependsOnNodeID: nodeIDs[dependency],
+			}); err != nil {
+				return db.WorkflowRun{}, fmt.Errorf("create dependency for workflow node %q: %w", nodeSpec.Key, err)
+			}
+		}
+	}
+	for _, checkpoint := range spec.ImportedCheckpoints {
+		nodeSpec := byKeyForWorkflowSpec(spec.Nodes, checkpoint.NodeKey)
+		active, err := qtx.HasActiveTaskForIssue(ctx, nodeSpec.IssueID)
+		if err != nil {
+			return db.WorkflowRun{}, fmt.Errorf("check active task before importing workflow checkpoint %q: %w", checkpoint.NodeKey, err)
+		}
+		if active {
+			return db.WorkflowRun{}, fmt.Errorf("cannot import workflow checkpoint %q while its issue has an active task", checkpoint.NodeKey)
+		}
+		nodeID := nodeIDs[checkpoint.NodeKey]
+		attemptID := newWorkflowUUID()
+		manifest := jsonObjectOrEmpty(checkpoint.Manifest)
+		if _, err := qtx.CreateImportedWorkflowNodeAttempt(ctx, db.CreateImportedWorkflowNodeAttemptParams{
+			ID:              attemptID,
+			NodeID:          nodeID,
+			ClaimEpoch:      1,
+			CanonicalCommit: optionalText(checkpoint.CanonicalCommit),
+			ArtifactDigest:  optionalText(checkpoint.ArtifactDigest),
+			Manifest:        manifest,
+		}); err != nil {
+			return db.WorkflowRun{}, fmt.Errorf("create imported workflow attempt %q: %w", checkpoint.NodeKey, err)
+		}
+		if _, err := qtx.CompleteImportedWorkflowNode(ctx, db.CompleteImportedWorkflowNodeParams{
+			ClaimEpoch: 1,
+			AttemptID:  attemptID,
+			NodeID:     nodeID,
+		}); err != nil {
+			return db.WorkflowRun{}, fmt.Errorf("complete imported workflow node %q: %w", checkpoint.NodeKey, err)
+		}
+		if _, err := qtx.CreateImportedWorkflowNodeResult(ctx, db.CreateImportedWorkflowNodeResultParams{
+			AttemptID:       attemptID,
+			ClaimEpoch:      1,
+			CanonicalCommit: strings.TrimSpace(checkpoint.CanonicalCommit),
+			ArtifactDigest:  strings.TrimSpace(checkpoint.ArtifactDigest),
+			Manifest:        manifest,
+			NodeID:          nodeID,
+		}); err != nil {
+			return db.WorkflowRun{}, fmt.Errorf("create imported workflow result %q: %w", checkpoint.NodeKey, err)
+		}
+	}
+	for _, checkpoint := range spec.ImportedCheckpoints {
+		successors, err := qtx.ReleaseReadyWorkflowSuccessors(ctx, nodeIDs[checkpoint.NodeKey])
+		if err != nil {
+			return db.WorkflowRun{}, fmt.Errorf("release successors after imported checkpoint %q: %w", checkpoint.NodeKey, err)
+		}
+		if err := resolveWorkflowSuccessorInputDigests(ctx, qtx, successors); err != nil {
+			return db.WorkflowRun{}, fmt.Errorf("resolve successors after imported checkpoint %q: %w", checkpoint.NodeKey, err)
+		}
+	}
+	if err := completeWorkflowRunIfTerminal(ctx, qtx, created.ID); err != nil {
+		return db.WorkflowRun{}, fmt.Errorf("complete fully imported workflow run: %w", err)
+	}
+	return created, nil
 }
 
 func byKeyForWorkflowSpec(nodes []WorkflowNodeSpec, key string) WorkflowNodeSpec {
@@ -978,6 +1022,7 @@ func (s *WorkflowService) ClaimIntegrationJobs(
 	daemonID string,
 	runtimeIDs []pgtype.UUID,
 	maxJobs int,
+	allowPublicationOutputs ...bool,
 ) ([]db.ClaimWorkflowIntegrationJobRow, error) {
 	if strings.TrimSpace(daemonID) == "" || len(runtimeIDs) == 0 || maxJobs < 1 {
 		return nil, nil
@@ -993,8 +1038,9 @@ func (s *WorkflowService) ClaimIntegrationJobs(
 				return fmt.Errorf("acquire workflow integration claim lock: %w", err)
 			}
 			claimed, err := qtx.ClaimWorkflowIntegrationJob(ctx, db.ClaimWorkflowIntegrationJobParams{
-				RuntimeIds: runtimeIDs,
-				DaemonID:   optionalText(daemonID),
+				AllowPublicationOutputChecks: len(allowPublicationOutputs) > 0 && allowPublicationOutputs[0],
+				RuntimeIds:                   runtimeIDs,
+				DaemonID:                     optionalText(daemonID),
 			})
 			if err != nil {
 				return err
@@ -1080,6 +1126,8 @@ func (s *WorkflowService) AcceptIntegratedResult(
 	eventID, nodeID, attemptID pgtype.UUID,
 	claimEpoch int64,
 	canonicalCommit string,
+	verifiedPaths []string,
+	checkerReports ...WorkflowCheckerCompletion,
 ) (db.WorkflowNodeResult, error) {
 	canonicalCommit = strings.TrimSpace(canonicalCommit)
 	if canonicalCommit == "" {
@@ -1087,12 +1135,31 @@ func (s *WorkflowService) AcceptIntegratedResult(
 	}
 	var result db.WorkflowNodeResult
 	err := s.runInTx(ctx, func(qtx *db.Queries) error {
+		var checkerLease db.LockWorkflowCheckerIntegrationRow
+		if len(checkerReports) > 0 {
+			if s.TxStarter == nil || len(checkerReports) != 1 {
+				return ErrScholarCheckerUnauthorized
+			}
+			if err := qtx.AcquireWorkflowClaimLock(ctx); err != nil {
+				return err
+			}
+			var err error
+			checkerLease, err = checkerIntegrationFence(ctx, qtx, eventID, nodeID, canonicalCommit, checkerReports[0])
+			if err != nil {
+				return err
+			}
+		}
 		existing, existingErr := qtx.GetWorkflowNodeResult(ctx, nodeID)
 		if existingErr == nil {
 			if existing.CanonicalCommit != canonicalCommit ||
 				!sameUUID(existing.AttemptID, attemptID) ||
 				existing.ClaimEpoch != claimEpoch {
 				return errors.New("workflow node already has a different accepted result")
+			}
+			if len(checkerReports) > 0 {
+				if err := checkCheckerIntegrationReplay(ctx, qtx, existing, checkerLease, checkerReports[0]); err != nil {
+					return err
+				}
 			}
 			if _, err := qtx.CompleteWorkflowOutboxEvent(ctx, eventID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return fmt.Errorf("complete replayed workflow integration event: %w", err)
@@ -1102,6 +1169,19 @@ func (s *WorkflowService) AcceptIntegratedResult(
 		}
 		if !errors.Is(existingErr, pgx.ErrNoRows) {
 			return fmt.Errorf("load accepted workflow result: %w", existingErr)
+		}
+		node, err := qtx.GetWorkflowNode(ctx, nodeID)
+		if err != nil {
+			return err
+		}
+		run, err := qtx.GetWorkflowRun(ctx, node.RunID)
+		if err != nil {
+			return err
+		}
+		if isPublicationWorkflow(run.ProjectID) && run.GraphVersion == publicationGraphV3 {
+			if err := validatePublicationIntegrationOutputs(run, node, canonicalCommit, verifiedPaths); err != nil {
+				return err
+			}
 		}
 		if _, err := qtx.MarkWorkflowNodeIntegrating(ctx, db.MarkWorkflowNodeIntegratingParams{
 			NodeID:     nodeID,
@@ -1125,7 +1205,7 @@ func (s *WorkflowService) AcceptIntegratedResult(
 		}); err != nil {
 			return fmt.Errorf("mark workflow attempt integrated: %w", err)
 		}
-		node, err := qtx.CompleteWorkflowNode(ctx, db.CompleteWorkflowNodeParams{
+		node, err = qtx.CompleteWorkflowNode(ctx, db.CompleteWorkflowNodeParams{
 			NodeID:     nodeID,
 			AttemptID:  attemptID,
 			ClaimEpoch: claimEpoch,
@@ -1135,6 +1215,11 @@ func (s *WorkflowService) AcceptIntegratedResult(
 		}
 		if _, err := qtx.ReleaseWorkflowAttemptResources(ctx, attemptID); err != nil {
 			return fmt.Errorf("release workflow resources: %w", err)
+		}
+		if len(checkerReports) > 0 {
+			if err := storeCheckerObservation(ctx, qtx, run, node, accepted, checkerLease, checkerReports[0]); err != nil {
+				return err
+			}
 		}
 		payload, _ := json.Marshal(map[string]any{
 			"attempt_id":       util.UUIDToString(attemptID),
@@ -1315,6 +1400,13 @@ func (s *WorkflowService) CompleteHumanGate(
 	verdict = strings.TrimSpace(strings.ToLower(verdict))
 	var gate db.WorkflowNode
 	err := s.runInTx(ctx, func(qtx *db.Queries) error {
+		run, err := qtx.GetWorkflowRunInWorkspace(ctx, db.GetWorkflowRunInWorkspaceParams{ID: runID, WorkspaceID: workspaceID})
+		if err != nil {
+			return fmt.Errorf("load workflow run: %w", err)
+		}
+		if isPublicationWorkflow(run.ProjectID) {
+			return errors.New("Publication gate requires a sealed Scholar decision")
+		}
 		current, err := qtx.GetWorkflowNode(ctx, nodeID)
 		if err != nil {
 			return fmt.Errorf("load workflow human gate: %w", err)
@@ -1421,6 +1513,9 @@ func (s *WorkflowService) PauseRun(
 ) (db.WorkflowRun, error) {
 	var run db.WorkflowRun
 	err := s.runInTx(ctx, func(qtx *db.Queries) error {
+		if err := qtx.AcquireWorkflowClaimLock(ctx); err != nil {
+			return fmt.Errorf("lock workflow run lifecycle: %w", err)
+		}
 		paused, err := qtx.PauseWorkflowRun(ctx, db.PauseWorkflowRunParams{
 			ID:          runID,
 			WorkspaceID: workspaceID,
@@ -1449,6 +1544,9 @@ func (s *WorkflowService) ResumeRun(
 ) (db.WorkflowRun, error) {
 	var run db.WorkflowRun
 	err := s.runInTx(ctx, func(qtx *db.Queries) error {
+		if err := qtx.AcquireWorkflowClaimLock(ctx); err != nil {
+			return fmt.Errorf("lock workflow run lifecycle: %w", err)
+		}
 		resumed, err := qtx.ResumeWorkflowRun(ctx, db.ResumeWorkflowRunParams{
 			ID:          runID,
 			WorkspaceID: workspaceID,

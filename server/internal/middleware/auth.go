@@ -13,6 +13,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
 func uuidToString(u pgtype.UUID) string { return util.UUIDToString(u) }
@@ -130,6 +131,12 @@ func Auth(queries *db.Queries, patCache *auth.PATCache, cloudPAT *auth.CloudPATV
 				// swapping the target let a request for workspace B run
 				// against A (GitHub #9403).
 				if checkTaskTokenWorkspaceTarget(w, r, queries, boundWorkspaceID) {
+					return
+				}
+				if tt.TriggerEvidenceKind.String == protocol.ScholarGraphQuestionTaskKind &&
+					(r.Method != http.MethodPost || r.URL.Path != "/api/workspaces/"+boundWorkspaceID+
+						"/question-tasks/"+uuidToString(tt.TaskID)+"/attest") {
+					writeError(w, http.StatusForbidden, "Scholar question credentials are scoped to their attestation")
 					return
 				}
 				r.Header.Set("X-User-ID", userID)

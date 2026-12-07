@@ -386,8 +386,9 @@ func (h *Handler) GetWorkflowRun(w http.ResponseWriter, r *http.Request) {
 }
 
 type workflowGateCompleteRequest struct {
-	CommentID string `json:"comment_id"`
-	Verdict   string `json:"verdict"`
+	CommentID     string                       `json:"comment_id"`
+	Verdict       string                       `json:"verdict"`
+	Authorization *service.ScholarGateEnvelope `json:"authorization,omitempty"`
 }
 
 func (h *Handler) CompleteWorkflowGate(w http.ResponseWriter, r *http.Request) {
@@ -410,8 +411,31 @@ func (h *Handler) CompleteWorkflowGate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req workflowGateCompleteRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 48<<10)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid workflow gate payload")
+		return
+	}
+	if req.Authorization != nil {
+		if req.CommentID != "" || req.Verdict != "" {
+			writeError(w, http.StatusBadRequest, "gate authorization and legacy fields are mutually exclusive")
+			return
+		}
+		receipt, err := h.WorkflowService.CompleteScholarGate(
+			r.Context(), workspaceID, runID, nodeID, requestUserID(r), *req.Authorization,
+		)
+		if errors.Is(err, service.ErrScholarGateUnauthorized) {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
+		if errors.Is(err, service.ErrScholarGateNoSigner) {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, receipt)
 		return
 	}
 	commentID, err := util.ParseUUID(req.CommentID)

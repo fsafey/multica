@@ -107,6 +107,10 @@ type ProjectWorkflowData struct {
 // Task represents a claimed task from the server.
 // Agent data (name, skills) is populated by the claim endpoint.
 type Task struct {
+	ScholarGraphQuestion          json.RawMessage `json:"scholar_graph_question,omitempty"`
+	ScholarQuestionEvidenceCommit string          `json:"scholar_question_evidence_commit,omitempty"`
+	ScholarQuestionReviewedPath   string          `json:"scholar_question_reviewed_path,omitempty"`
+	ScholarQuestionModel          string          `json:"scholar_question_model,omitempty"`
 	// StartClaimSupported gates retries when talking to older servers.
 	StartClaimSupported  bool                   `json:"start_claim_supported,omitempty"`
 	DispatchedAt         string                 `json:"dispatched_at,omitempty"`
