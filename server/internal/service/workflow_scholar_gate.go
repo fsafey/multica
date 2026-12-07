@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -276,6 +277,26 @@ func (s *WorkflowService) CompleteScholarGate(
 		if err != nil {
 			return fmt.Errorf("load Scholar workflow gate: %w", err)
 		}
+		if node.Generation > auth.Target.Generation {
+			// Rebuild keeps the node identity and fences all earlier attempts.
+			// An earlier authorization can only read its retained receipt.
+			historical := node
+			historical.Generation = auth.Target.Generation
+			if err := validateScholarGateBinding(run, historical, auth); err != nil {
+				return err
+			}
+			attempt, err := qtx.GetScholarGateHistoricalAttempt(ctx, db.GetScholarGateHistoricalAttemptParams{
+				NodeID: node.ID, ClaimEpoch: *auth.Target.ClaimEpoch + 1,
+			})
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errScholarGateNoReceipt
+			}
+			if err != nil {
+				return err
+			}
+			receipt, err = verifyRetainedScholarGateReceipt(attempt.Manifest, attempt.ArtifactDigest.String, auth)
+			return err
+		}
 		if err := validateScholarGateBinding(run, node, auth); err != nil {
 			return err
 		}
@@ -389,6 +410,10 @@ func readScholarGateReceipt(ctx context.Context, qtx *db.Queries, node db.Workfl
 	if len(raw) == 0 {
 		return ScholarGateReceipt{}, errScholarGateNoReceipt
 	}
+	return verifyRetainedScholarGateReceipt(raw, digest, auth)
+}
+
+func verifyRetainedScholarGateReceipt(raw []byte, digest string, auth scholarGateAuthorization) (ScholarGateReceipt, error) {
 	var prior scholarGateManifest
 	if err := json.Unmarshal(raw, &prior); err != nil || prior.AuthorizationDigest != auth.digest ||
 		prior.ApplicationID != auth.ApplicationID || !scholarGateDigest.MatchString(digest) {

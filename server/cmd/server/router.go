@@ -1794,6 +1794,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Post("/question-tasks/{taskId}/attest", h.AttestScholarQuestion)
 					r.Get("/workflow-runs", h.ListWorkflowRuns)
 					r.Get("/workflow-runs/{runId}", h.GetWorkflowRun)
+					r.Get("/workflow-runs/{runId}/nodes/{nodeId}/rebuild/{operationId}", h.ReadScholarRebuild)
 					// The workspace MCP library — member-visible so an agent
 					// owner can see what is available to add to their agent.
 					// The payload is names and transports only; the stored
@@ -1843,6 +1844,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Post("/workflow-runs/{runId}/cancel", h.CancelWorkflowRun)
 					r.Post("/workflow-runs/{runId}/nodes/{nodeId}/gate-complete", h.CompleteWorkflowGate)
 					r.Post("/workflow-runs/{runId}/nodes/{nodeId}/question-task", h.DispatchScholarQuestion)
+					r.Post("/workflow-runs/{runId}/nodes/{nodeId}/rebuild", h.RequestScholarRebuild)
 					r.Post("/workflow-runs/{runId}/nodes/{nodeId}/retry", h.RetryWorkflowNode)
 					r.Post("/workflow-runs/{runId}/nodes/{nodeId}/cancel", h.CancelWorkflowNode)
 					// Publishing. The author uploads an artifact bundle and we
