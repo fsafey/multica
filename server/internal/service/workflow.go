@@ -635,162 +635,165 @@ func (s *WorkflowService) CreateWorkflowRun(ctx context.Context, spec WorkflowGr
 
 	var run db.WorkflowRun
 	err = s.runInTx(ctx, func(qtx *db.Queries) error {
-		created, err := qtx.CreateWorkflowRun(ctx, db.CreateWorkflowRunParams{
-			WorkspaceID:       spec.WorkspaceID,
-			ProjectID:         spec.ProjectID,
-			AnchorIssueID:     spec.AnchorIssueID,
-			GraphKey:          strings.TrimSpace(spec.GraphKey),
-			GraphVersion:      strings.TrimSpace(spec.GraphVersion),
-			Status:            "running",
-			IntegrationPoolID: spec.IntegrationPoolID,
-			WipLimit:          spec.WIPLimit,
-			HumanGateLimit:    spec.HumanGateLimit,
-			InputDigest:       optionalText(spec.InputDigest),
-			LawDigest:         optionalText(spec.LawDigest),
-			Metadata:          jsonObjectOrEmpty(spec.Metadata),
-			CreatedBy:         spec.CreatedBy,
-		})
-		if err != nil {
-			return fmt.Errorf("create workflow run: %w", err)
-		}
-		run = created
+		var createErr error
+		run, createErr = createWorkflowRunLocked(ctx, qtx, spec)
+		return createErr
+	})
+	return run, err
+}
 
-		nodeIDs := make(map[string]pgtype.UUID, len(spec.Nodes))
-		now := time.Now()
-		for _, nodeSpec := range spec.Nodes {
-			state := "pending"
-			var readyAt pgtype.Timestamptz
-			var stealableAt pgtype.Timestamptz
-			if len(nodeSpec.DependsOn) == 0 {
-				if nodeSpec.ExecutorKind == "human_gate" {
-					state = "waiting_human"
-				} else if nodeSpec.ExecutorKind == "deterministic" {
-					state = "ready"
-					readyAt = pgtype.Timestamptz{Time: now, Valid: true}
-				} else {
-					state = "ready"
-					readyAt = pgtype.Timestamptz{Time: now, Valid: true}
-					pool, err := qtx.GetRuntimePool(ctx, nodeSpec.RuntimePoolID)
-					if err != nil {
-						return fmt.Errorf("reload runtime pool for root node %q: %w", nodeSpec.Key, err)
-					}
-					stealableAt = pgtype.Timestamptz{
-						Time:  now.Add(time.Duration(pool.AffinityGraceSeconds) * time.Second),
-						Valid: true,
-					}
-				}
-			}
-			maxAttempts := nodeSpec.MaxAttempts
-			if maxAttempts < 1 {
-				maxAttempts = 3
-			}
-			outputContract := jsonObjectOrEmpty(nodeSpec.OutputContract)
-			node, err := qtx.CreateWorkflowNode(ctx, db.CreateWorkflowNodeParams{
-				RunID:             created.ID,
-				IssueID:           nodeSpec.IssueID,
-				PassageKey:        strings.TrimSpace(nodeSpec.PassageKey),
-				NodeKey:           strings.TrimSpace(nodeSpec.NodeKey),
-				Generation:        1,
-				ExecutorKind:      nodeSpec.ExecutorKind,
-				AgentID:           nodeSpec.AgentID,
-				RuntimePoolID:     nodeSpec.RuntimePoolID,
-				State:             state,
-				Priority:          nodeSpec.Priority,
-				PreferredDaemonID: optionalText(nodeSpec.PreferredDaemonID),
-				StealableAt:       stealableAt,
-				InputDigest:       optionalText(nodeSpec.InputDigest),
-				LawDigest:         optionalText(nodeSpec.LawDigest),
-				OutputContract:    outputContract,
-				MaxAttempts:       maxAttempts,
-				ReadyAt:           readyAt,
-			})
-			if err != nil {
-				return fmt.Errorf("create workflow node %q: %w", nodeSpec.Key, err)
-			}
-			nodeIDs[nodeSpec.Key] = node.ID
-			for _, resourceSpec := range nodeSpec.Resources {
-				mode := resourceSpec.Mode
-				if mode == "" {
-					mode = "exclusive"
-				}
-				if _, err := qtx.CreateWorkflowNodeResource(ctx, db.CreateWorkflowNodeResourceParams{
-					NodeID:      node.ID,
-					ResourceKey: strings.TrimSpace(resourceSpec.Key),
-					Mode:        mode,
-				}); err != nil {
-					return fmt.Errorf("create resource for workflow node %q: %w", nodeSpec.Key, err)
-				}
-			}
-		}
-		for _, nodeSpec := range spec.Nodes {
-			nodeID := nodeIDs[nodeSpec.Key]
-			for _, dependency := range nodeSpec.DependsOn {
-				if _, err := qtx.CreateWorkflowNodeDependency(ctx, db.CreateWorkflowNodeDependencyParams{
-					NodeID:          nodeID,
-					DependsOnNodeID: nodeIDs[dependency],
-				}); err != nil {
-					return fmt.Errorf("create dependency for workflow node %q: %w", nodeSpec.Key, err)
-				}
-			}
-		}
-		for _, checkpoint := range spec.ImportedCheckpoints {
-			nodeSpec := byKeyForWorkflowSpec(spec.Nodes, checkpoint.NodeKey)
-			active, err := qtx.HasActiveTaskForIssue(ctx, nodeSpec.IssueID)
-			if err != nil {
-				return fmt.Errorf("check active task before importing workflow checkpoint %q: %w", checkpoint.NodeKey, err)
-			}
-			if active {
-				return fmt.Errorf("cannot import workflow checkpoint %q while its issue has an active task", checkpoint.NodeKey)
-			}
-			nodeID := nodeIDs[checkpoint.NodeKey]
-			attemptID := newWorkflowUUID()
-			manifest := jsonObjectOrEmpty(checkpoint.Manifest)
-			if _, err := qtx.CreateImportedWorkflowNodeAttempt(ctx, db.CreateImportedWorkflowNodeAttemptParams{
-				ID:              attemptID,
-				NodeID:          nodeID,
-				ClaimEpoch:      1,
-				CanonicalCommit: optionalText(checkpoint.CanonicalCommit),
-				ArtifactDigest:  optionalText(checkpoint.ArtifactDigest),
-				Manifest:        manifest,
-			}); err != nil {
-				return fmt.Errorf("create imported workflow attempt %q: %w", checkpoint.NodeKey, err)
-			}
-			if _, err := qtx.CompleteImportedWorkflowNode(ctx, db.CompleteImportedWorkflowNodeParams{
-				ClaimEpoch: 1,
-				AttemptID:  attemptID,
-				NodeID:     nodeID,
-			}); err != nil {
-				return fmt.Errorf("complete imported workflow node %q: %w", checkpoint.NodeKey, err)
-			}
-			if _, err := qtx.CreateImportedWorkflowNodeResult(ctx, db.CreateImportedWorkflowNodeResultParams{
-				AttemptID:       attemptID,
-				ClaimEpoch:      1,
-				CanonicalCommit: strings.TrimSpace(checkpoint.CanonicalCommit),
-				ArtifactDigest:  strings.TrimSpace(checkpoint.ArtifactDigest),
-				Manifest:        manifest,
-				NodeID:          nodeID,
-			}); err != nil {
-				return fmt.Errorf("create imported workflow result %q: %w", checkpoint.NodeKey, err)
-			}
-		}
-		for _, checkpoint := range spec.ImportedCheckpoints {
-			successors, err := qtx.ReleaseReadyWorkflowSuccessors(ctx, nodeIDs[checkpoint.NodeKey])
-			if err != nil {
-				return fmt.Errorf("release successors after imported checkpoint %q: %w", checkpoint.NodeKey, err)
-			}
-			if err := resolveWorkflowSuccessorInputDigests(ctx, qtx, successors); err != nil {
-				return fmt.Errorf("resolve successors after imported checkpoint %q: %w", checkpoint.NodeKey, err)
-			}
-		}
-		if err := completeWorkflowRunIfTerminal(ctx, qtx, created.ID); err != nil {
-			return fmt.Errorf("complete fully imported workflow run: %w", err)
-		}
-		return nil
+// createWorkflowRunLocked persists an admitted spec under its owner's transaction.
+func createWorkflowRunLocked(ctx context.Context, qtx *db.Queries, spec WorkflowGraphSpec) (db.WorkflowRun, error) {
+	created, err := qtx.CreateWorkflowRun(ctx, db.CreateWorkflowRunParams{
+		WorkspaceID:       spec.WorkspaceID,
+		ProjectID:         spec.ProjectID,
+		AnchorIssueID:     spec.AnchorIssueID,
+		GraphKey:          strings.TrimSpace(spec.GraphKey),
+		GraphVersion:      strings.TrimSpace(spec.GraphVersion),
+		Status:            "running",
+		IntegrationPoolID: spec.IntegrationPoolID,
+		WipLimit:          spec.WIPLimit,
+		HumanGateLimit:    spec.HumanGateLimit,
+		InputDigest:       optionalText(spec.InputDigest),
+		LawDigest:         optionalText(spec.LawDigest),
+		Metadata:          jsonObjectOrEmpty(spec.Metadata),
+		CreatedBy:         spec.CreatedBy,
 	})
 	if err != nil {
-		return db.WorkflowRun{}, err
+		return db.WorkflowRun{}, fmt.Errorf("create workflow run: %w", err)
 	}
-	return run, nil
+
+	nodeIDs := make(map[string]pgtype.UUID, len(spec.Nodes))
+	now := time.Now()
+	for _, nodeSpec := range spec.Nodes {
+		state := "pending"
+		var readyAt pgtype.Timestamptz
+		var stealableAt pgtype.Timestamptz
+		if len(nodeSpec.DependsOn) == 0 {
+			if nodeSpec.ExecutorKind == "human_gate" {
+				state = "waiting_human"
+			} else if nodeSpec.ExecutorKind == "deterministic" {
+				state = "ready"
+				readyAt = pgtype.Timestamptz{Time: now, Valid: true}
+			} else {
+				state = "ready"
+				readyAt = pgtype.Timestamptz{Time: now, Valid: true}
+				pool, err := qtx.GetRuntimePool(ctx, nodeSpec.RuntimePoolID)
+				if err != nil {
+					return db.WorkflowRun{}, fmt.Errorf("reload runtime pool for root node %q: %w", nodeSpec.Key, err)
+				}
+				stealableAt = pgtype.Timestamptz{
+					Time:  now.Add(time.Duration(pool.AffinityGraceSeconds) * time.Second),
+					Valid: true,
+				}
+			}
+		}
+		maxAttempts := nodeSpec.MaxAttempts
+		if maxAttempts < 1 {
+			maxAttempts = 3
+		}
+		outputContract := jsonObjectOrEmpty(nodeSpec.OutputContract)
+		node, err := qtx.CreateWorkflowNode(ctx, db.CreateWorkflowNodeParams{
+			RunID:             created.ID,
+			IssueID:           nodeSpec.IssueID,
+			PassageKey:        strings.TrimSpace(nodeSpec.PassageKey),
+			NodeKey:           strings.TrimSpace(nodeSpec.NodeKey),
+			Generation:        1,
+			ExecutorKind:      nodeSpec.ExecutorKind,
+			AgentID:           nodeSpec.AgentID,
+			RuntimePoolID:     nodeSpec.RuntimePoolID,
+			State:             state,
+			Priority:          nodeSpec.Priority,
+			PreferredDaemonID: optionalText(nodeSpec.PreferredDaemonID),
+			StealableAt:       stealableAt,
+			InputDigest:       optionalText(nodeSpec.InputDigest),
+			LawDigest:         optionalText(nodeSpec.LawDigest),
+			OutputContract:    outputContract,
+			MaxAttempts:       maxAttempts,
+			ReadyAt:           readyAt,
+		})
+		if err != nil {
+			return db.WorkflowRun{}, fmt.Errorf("create workflow node %q: %w", nodeSpec.Key, err)
+		}
+		nodeIDs[nodeSpec.Key] = node.ID
+		for _, resourceSpec := range nodeSpec.Resources {
+			mode := resourceSpec.Mode
+			if mode == "" {
+				mode = "exclusive"
+			}
+			if _, err := qtx.CreateWorkflowNodeResource(ctx, db.CreateWorkflowNodeResourceParams{
+				NodeID:      node.ID,
+				ResourceKey: strings.TrimSpace(resourceSpec.Key),
+				Mode:        mode,
+			}); err != nil {
+				return db.WorkflowRun{}, fmt.Errorf("create resource for workflow node %q: %w", nodeSpec.Key, err)
+			}
+		}
+	}
+	for _, nodeSpec := range spec.Nodes {
+		nodeID := nodeIDs[nodeSpec.Key]
+		for _, dependency := range nodeSpec.DependsOn {
+			if _, err := qtx.CreateWorkflowNodeDependency(ctx, db.CreateWorkflowNodeDependencyParams{
+				NodeID:          nodeID,
+				DependsOnNodeID: nodeIDs[dependency],
+			}); err != nil {
+				return db.WorkflowRun{}, fmt.Errorf("create dependency for workflow node %q: %w", nodeSpec.Key, err)
+			}
+		}
+	}
+	for _, checkpoint := range spec.ImportedCheckpoints {
+		nodeSpec := byKeyForWorkflowSpec(spec.Nodes, checkpoint.NodeKey)
+		active, err := qtx.HasActiveTaskForIssue(ctx, nodeSpec.IssueID)
+		if err != nil {
+			return db.WorkflowRun{}, fmt.Errorf("check active task before importing workflow checkpoint %q: %w", checkpoint.NodeKey, err)
+		}
+		if active {
+			return db.WorkflowRun{}, fmt.Errorf("cannot import workflow checkpoint %q while its issue has an active task", checkpoint.NodeKey)
+		}
+		nodeID := nodeIDs[checkpoint.NodeKey]
+		attemptID := newWorkflowUUID()
+		manifest := jsonObjectOrEmpty(checkpoint.Manifest)
+		if _, err := qtx.CreateImportedWorkflowNodeAttempt(ctx, db.CreateImportedWorkflowNodeAttemptParams{
+			ID:              attemptID,
+			NodeID:          nodeID,
+			ClaimEpoch:      1,
+			CanonicalCommit: optionalText(checkpoint.CanonicalCommit),
+			ArtifactDigest:  optionalText(checkpoint.ArtifactDigest),
+			Manifest:        manifest,
+		}); err != nil {
+			return db.WorkflowRun{}, fmt.Errorf("create imported workflow attempt %q: %w", checkpoint.NodeKey, err)
+		}
+		if _, err := qtx.CompleteImportedWorkflowNode(ctx, db.CompleteImportedWorkflowNodeParams{
+			ClaimEpoch: 1,
+			AttemptID:  attemptID,
+			NodeID:     nodeID,
+		}); err != nil {
+			return db.WorkflowRun{}, fmt.Errorf("complete imported workflow node %q: %w", checkpoint.NodeKey, err)
+		}
+		if _, err := qtx.CreateImportedWorkflowNodeResult(ctx, db.CreateImportedWorkflowNodeResultParams{
+			AttemptID:       attemptID,
+			ClaimEpoch:      1,
+			CanonicalCommit: strings.TrimSpace(checkpoint.CanonicalCommit),
+			ArtifactDigest:  strings.TrimSpace(checkpoint.ArtifactDigest),
+			Manifest:        manifest,
+			NodeID:          nodeID,
+		}); err != nil {
+			return db.WorkflowRun{}, fmt.Errorf("create imported workflow result %q: %w", checkpoint.NodeKey, err)
+		}
+	}
+	for _, checkpoint := range spec.ImportedCheckpoints {
+		successors, err := qtx.ReleaseReadyWorkflowSuccessors(ctx, nodeIDs[checkpoint.NodeKey])
+		if err != nil {
+			return db.WorkflowRun{}, fmt.Errorf("release successors after imported checkpoint %q: %w", checkpoint.NodeKey, err)
+		}
+		if err := resolveWorkflowSuccessorInputDigests(ctx, qtx, successors); err != nil {
+			return db.WorkflowRun{}, fmt.Errorf("resolve successors after imported checkpoint %q: %w", checkpoint.NodeKey, err)
+		}
+	}
+	if err := completeWorkflowRunIfTerminal(ctx, qtx, created.ID); err != nil {
+		return db.WorkflowRun{}, fmt.Errorf("complete fully imported workflow run: %w", err)
+	}
+	return created, nil
 }
 
 func byKeyForWorkflowSpec(nodes []WorkflowNodeSpec, key string) WorkflowNodeSpec {
