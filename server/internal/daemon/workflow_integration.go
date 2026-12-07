@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/multica-ai/multica/server/internal/daemon/execenv"
+	"github.com/multica-ai/multica/server/internal/workflowchecker"
 )
 
 type workflowIntegrationConflictError struct {
@@ -106,6 +107,16 @@ func (d *Daemon) handleWorkflowIntegration(ctx context.Context, task Task, logge
 		return
 	}
 	defer os.RemoveAll(tempRoot)
+	// Hold the lease attempt obtained before reading or checking the integrated tree.
+	checker, enabled := configuredCheckerRunner()
+	checkerStage := workflowchecker.StageForPredecessor(job.NodeKey)
+	var checkerAttempt int32
+	if enabled && checkerStage != "" && job.EventType == "workflow.artifact_submitted" {
+		checkerAttempt, err = d.client.WorkflowCheckerLease(integrationCtx, job.EventID)
+		if err != nil {
+			logger.Warn("independent checker lease unavailable")
+		}
+	}
 	var canonicalCommit string
 	if job.EventType == "workflow.deterministic_ready" {
 		canonicalCommit, err = integrateDeterministicWorkflowNode(
@@ -147,7 +158,22 @@ func (d *Daemon) handleWorkflowIntegration(ctx context.Context, task Task, logge
 		d.reportWorkflowIntegrationFailure(ctx, job, err, false, logger)
 		return
 	}
-	if err := d.client.CompleteWorkflowIntegration(integrationCtx, job.EventID, canonicalCommit, contract.RequiredPaths); err != nil {
+	var checkerReport *workflowchecker.IntegrationReport
+	if checkerAttempt > 0 {
+		observation, checkErr := checker.run(integrationCtx, assignment.AbsPath, canonicalCommit, tempRoot, job.PassageKey, checkerStage)
+		if checkErr != nil {
+			logger.Info("integrated checkpoint awaits human review", "reason", checkErr.Error())
+		} else {
+			report := workflowchecker.IntegrationReport{LeaseAttempt: checkerAttempt, Observation: observation}
+			report.Authentication, checkErr = workflowchecker.ReportAuthentication(job.EventID, canonicalCommit, report)
+			if checkErr == nil {
+				checkerReport = &report
+			} else {
+				logger.Info("integrated checkpoint awaits human review", "reason", checkErr.Error())
+			}
+		}
+	}
+	if err := d.client.CompleteWorkflowIntegration(integrationCtx, job.EventID, canonicalCommit, contract.RequiredPaths, checkerReport); err != nil {
 		// The canonical commit already carries a durable provenance trailer.
 		// A later lease owner will detect it and replay acceptance without
 		// applying the diff twice.

@@ -35,6 +35,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/runtimeapps"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/util"
+	"github.com/multica-ai/multica/server/internal/workflowchecker"
 	"github.com/multica-ai/multica/server/pkg/agent"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
@@ -5110,19 +5111,42 @@ func (h *Handler) RenewWorkflowIntegrationLease(w http.ResponseWriter, r *http.R
 }
 
 type workflowIntegrationCompleteRequest struct {
-	CanonicalCommit     string   `json:"canonical_commit"`
-	VerifiedOutputPaths []string `json:"verified_output_paths"`
+	CanonicalCommit     string                             `json:"canonical_commit"`
+	VerifiedOutputPaths []string                           `json:"verified_output_paths"`
+	CheckerReport       *workflowchecker.IntegrationReport `json:"checker_report,omitempty"`
 }
 
 func (h *Handler) CompleteWorkflowIntegration(w http.ResponseWriter, r *http.Request) {
-	job, ok := h.requireWorkflowIntegrationJob(w, r, chi.URLParam(r, "eventId"))
-	if !ok {
-		return
-	}
 	var req workflowIntegrationCompleteRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.CanonicalCommit) == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil || strings.TrimSpace(req.CanonicalCommit) == "" {
 		writeError(w, http.StatusBadRequest, "canonical_commit is required")
 		return
+	}
+	var job db.GetWorkflowIntegrationJobRow
+	var checker []service.WorkflowCheckerCompletion
+	if req.CheckerReport == nil {
+		var ok bool
+		job, ok = h.requireWorkflowIntegrationJob(w, r, chi.URLParam(r, "eventId"))
+		if !ok {
+			return
+		}
+	} else {
+		eventID, ok := parseUUIDOrBadRequest(w, chi.URLParam(r, "eventId"), "event_id")
+		if !ok {
+			return
+		}
+		var err error
+		job, err = h.Queries.GetWorkflowIntegrationJob(r.Context(), eventID)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "workflow integration job not found")
+			return
+		}
+		if !h.requireDaemonWorkspaceAccess(w, r, uuidToString(job.WorkspaceID)) {
+			return
+		}
+		checker = append(checker, service.WorkflowCheckerCompletion{
+			DaemonID: middleware.DaemonIDFromContext(r.Context()), Report: *req.CheckerReport,
+		})
 	}
 	result, err := h.WorkflowService.AcceptIntegratedResult(
 		r.Context(),
@@ -5132,6 +5156,7 @@ func (h *Handler) CompleteWorkflowIntegration(w http.ResponseWriter, r *http.Req
 		job.ClaimEpoch,
 		req.CanonicalCommit,
 		req.VerifiedOutputPaths,
+		checker...,
 	)
 	if err != nil {
 		writeError(w, http.StatusConflict, err.Error())

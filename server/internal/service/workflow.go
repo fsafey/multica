@@ -1124,6 +1124,7 @@ func (s *WorkflowService) AcceptIntegratedResult(
 	claimEpoch int64,
 	canonicalCommit string,
 	verifiedPaths []string,
+	checkerReports ...WorkflowCheckerCompletion,
 ) (db.WorkflowNodeResult, error) {
 	canonicalCommit = strings.TrimSpace(canonicalCommit)
 	if canonicalCommit == "" {
@@ -1131,12 +1132,31 @@ func (s *WorkflowService) AcceptIntegratedResult(
 	}
 	var result db.WorkflowNodeResult
 	err := s.runInTx(ctx, func(qtx *db.Queries) error {
+		var checkerLease db.LockWorkflowCheckerIntegrationRow
+		if len(checkerReports) > 0 {
+			if s.TxStarter == nil || len(checkerReports) != 1 {
+				return ErrScholarCheckerUnauthorized
+			}
+			if err := qtx.AcquireWorkflowClaimLock(ctx); err != nil {
+				return err
+			}
+			var err error
+			checkerLease, err = checkerIntegrationFence(ctx, qtx, eventID, nodeID, canonicalCommit, checkerReports[0])
+			if err != nil {
+				return err
+			}
+		}
 		existing, existingErr := qtx.GetWorkflowNodeResult(ctx, nodeID)
 		if existingErr == nil {
 			if existing.CanonicalCommit != canonicalCommit ||
 				!sameUUID(existing.AttemptID, attemptID) ||
 				existing.ClaimEpoch != claimEpoch {
 				return errors.New("workflow node already has a different accepted result")
+			}
+			if len(checkerReports) > 0 {
+				if err := checkCheckerIntegrationReplay(ctx, qtx, existing, checkerLease, checkerReports[0]); err != nil {
+					return err
+				}
 			}
 			if _, err := qtx.CompleteWorkflowOutboxEvent(ctx, eventID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return fmt.Errorf("complete replayed workflow integration event: %w", err)
@@ -1192,6 +1212,11 @@ func (s *WorkflowService) AcceptIntegratedResult(
 		}
 		if _, err := qtx.ReleaseWorkflowAttemptResources(ctx, attemptID); err != nil {
 			return fmt.Errorf("release workflow resources: %w", err)
+		}
+		if len(checkerReports) > 0 {
+			if err := storeCheckerObservation(ctx, qtx, run, node, accepted, checkerLease, checkerReports[0]); err != nil {
+				return err
+			}
 		}
 		payload, _ := json.Marshal(map[string]any{
 			"attempt_id":       util.UUIDToString(attemptID),

@@ -1648,6 +1648,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		r.Get("/workflow-integrations/{eventId}/bundle", h.DownloadWorkflowIntegrationBundle)
 		r.Post("/workflow-integrations/{eventId}/lease", h.RenewWorkflowIntegrationLease)
 		r.Post("/workflow-integrations/{eventId}/complete", h.CompleteWorkflowIntegration)
+		r.Get("/workflow-integrations/{eventId}/checker-lease", h.ScholarCheckerLease)
 		r.Post("/workflow-integrations/{eventId}/fail", h.FailWorkflowIntegration)
 		r.Post("/runtimes/{runtimeId}/tasks/{taskId}/skill-bundles/resolve", h.ResolveTaskSkillBundles)
 		r.Get("/runtimes/{runtimeId}/tasks/pending", h.ListPendingTasksByRuntime)
@@ -1794,6 +1795,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Post("/question-tasks/{taskId}/attest", h.AttestScholarQuestion)
 					r.Get("/workflow-runs", h.ListWorkflowRuns)
 					r.Get("/workflow-runs/{runId}", h.GetWorkflowRun)
+					r.Post("/workflow-runs/{runId}/nodes/{nodeId}/checker-proof", h.ScholarCheckerProof)
 					// The workspace MCP library — member-visible so an agent
 					// owner can see what is available to add to their agent.
 					// The payload is names and transports only; the stored

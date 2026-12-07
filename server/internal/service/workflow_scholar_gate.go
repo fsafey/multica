@@ -69,17 +69,19 @@ type scholarGateTarget struct {
 }
 
 type scholarGateAuthorization struct {
-	SchemaVersion   int               `json:"schema_version"`
-	Audience        string            `json:"audience"`
-	Operation       string            `json:"operation"`
-	ApplicationID   string            `json:"application_id"`
-	DecisionID      string            `json:"decision_id"`
-	ProposalID      string            `json:"proposal_id"`
-	ProposalVersion int               `json:"proposal_version"`
-	Verdict         string            `json:"verdict"`
-	ActorKind       string            `json:"actor_kind"`
-	Reason          *string           `json:"reason,omitempty"`
-	Target          scholarGateTarget `json:"target"`
+	SchemaVersion   int                  `json:"schema_version"`
+	Audience        string               `json:"audience"`
+	Operation       string               `json:"operation"`
+	ApplicationID   string               `json:"application_id"`
+	DecisionID      string               `json:"decision_id"`
+	ProposalID      string               `json:"proposal_id"`
+	ProposalVersion int                  `json:"proposal_version"`
+	Verdict         string               `json:"verdict"`
+	ActorKind       string               `json:"actor_kind"`
+	Reason          *string              `json:"reason,omitempty"`
+	Target          scholarGateTarget    `json:"target"`
+	ProposalDigest  string               `json:"proposal_digest,omitempty"`
+	CheckerProof    *ScholarGateEnvelope `json:"checker_proof,omitempty"`
 	// Computed from the exact verified envelope bytes.
 	digest string
 }
@@ -195,10 +197,17 @@ func verifyScholarGateEnvelope(envelope ScholarGateEnvelope, publicKey ed25519.P
 	if auth.Verdict != "approved" && (auth.Reason == nil || utf8.RuneCountInString(strings.TrimSpace(*auth.Reason)) < 8) {
 		return auth, ErrScholarGateUnauthorized
 	}
-	// The Scholar producer signature does not attest that the independent
-	// checker ran on this predecessor. Keep service promotion closed until
-	// a separate checker attestation is available.
-	if auth.ActorKind != "human" {
+	switch auth.ActorKind {
+	case "human":
+		if auth.CheckerProof != nil || auth.ProposalDigest != "" {
+			return auth, ErrScholarGateUnauthorized
+		}
+	case "service":
+		if auth.Verdict != "approved" || !validCheckerTarget(target) || auth.CheckerProof == nil ||
+			!checkerProposalDigest.MatchString(auth.ProposalDigest) {
+			return auth, ErrScholarGateUnauthorized
+		}
+	default:
 		return auth, ErrScholarGateUnauthorized
 	}
 	switch auth.Verdict {
@@ -296,6 +305,11 @@ func (s *WorkflowService) CompleteScholarGate(
 		if dependency.CanonicalCommit != auth.Target.PredecessorCommit ||
 			scholarWireArtifactDigest(dependency.ArtifactDigest) != auth.Target.PredecessorArtifactDigest {
 			return errors.New("Scholar gate authorization does not match integrated predecessor evidence")
+		}
+		if auth.ActorKind == "service" {
+			if err := verifyServiceCheckerProof(ctx, qtx, nodeID, auth); err != nil {
+				return err
+			}
 		}
 		receipt, err = recordScholarGate(ctx, qtx, node, auth, disposition)
 		return err
