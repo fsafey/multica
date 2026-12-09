@@ -145,22 +145,8 @@ func TestScholarQuestionSeatbeltCannotReadWriteOrExecuteOutsideScratch(t *testin
 	}
 }
 
-func TestScholarQuestionProviderKeyPrefersRunnerOnlyVariable(t *testing.T) {
-	t.Setenv("ANTHROPIC_API_KEY", "inherited")
-	t.Setenv(scholarQuestionProviderKeyEnv, "")
-	if got := scholarQuestionProviderKey(); got != "inherited" {
-		t.Fatalf("fallback key = %q, want the inherited ANTHROPIC_API_KEY", got)
-	}
-	t.Setenv(scholarQuestionProviderKeyEnv, "runner-only")
-	if got := scholarQuestionProviderKey(); got != "runner-only" {
-		t.Fatalf("key = %q, want the runner-only variable to win", got)
-	}
-}
-
-func TestScholarQuestionHarnessKeysRequireMulticaNamespace(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("macOS Scholar question runner fixture")
-	}
+func scholarQuestionRunnerFixture(t *testing.T) (Config, string, string, string) {
+	t.Helper()
 	repo := t.TempDir()
 	runGit := func(args ...string) string {
 		cmd := exec.Command(scholarQuestionGit, append([]string{"-C", repo}, args...)...)
@@ -210,12 +196,58 @@ func TestScholarQuestionHarnessKeysRequireMulticaNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", fakeBin+":"+os.Getenv("PATH"))
-	t.Setenv(scholarQuestionProviderKeyEnv, "runner-claude-key")
 
 	cfg := Config{
 		ServerBaseURL: "http://127.0.0.1:8080",
 		Agents:        map[string]AgentEntry{"claude": {Path: executable}},
 	}
+	return cfg, repo, pin, digest
+}
+
+func TestScholarQuestionProviderKeyPrefersRunnerOnlyVariable(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "inherited")
+	t.Setenv(scholarQuestionProviderKeyEnv, "")
+	if got := scholarQuestionProviderKey(); got != "" {
+		t.Fatalf("plain ANTHROPIC_API_KEY fallback = %q, want empty string", got)
+	}
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv(scholarQuestionProviderKeyEnv, "runner-only")
+	if got := scholarQuestionProviderKey(); got != "runner-only" {
+		t.Fatalf("key = %q, want runner-only", got)
+	}
+
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	cfg, repo, pin, digest := scholarQuestionRunnerFixture(t)
+	t.Setenv(scholarQuestionProducerKeyEnv, "runner-producer")
+	t.Setenv(scholarQuestionSigningKeyEnv, "runner-signing")
+
+	// With only plain ANTHROPIC_API_KEY set, newScholarQuestionRunner must fail closed.
+	t.Setenv("ANTHROPIC_API_KEY", "inherited")
+	t.Setenv(scholarQuestionProviderKeyEnv, "")
+	if _, err := newScholarQuestionRunner(cfg, repo, pin, digest); err == nil {
+		t.Fatal("runner accepted plain ANTHROPIC_API_KEY instead of failing closed")
+	}
+
+	// With only MULTICA_SCHOLAR_QUESTION_ANTHROPIC_API_KEY set, it is used.
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv(scholarQuestionProviderKeyEnv, "runner-only")
+	runner, err := newScholarQuestionRunner(cfg, repo, pin, digest)
+	if err != nil {
+		t.Fatalf("newScholarQuestionRunner with %s failed: %v", scholarQuestionProviderKeyEnv, err)
+	}
+	if runner.providerKey != "runner-only" {
+		t.Fatalf("runner.providerKey = %q, want runner-only", runner.providerKey)
+	}
+}
+
+func TestScholarQuestionHarnessKeysRequireMulticaNamespace(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS Scholar question runner fixture")
+	}
+	cfg, repo, pin, digest := scholarQuestionRunnerFixture(t)
+	t.Setenv(scholarQuestionProviderKeyEnv, "runner-claude-key")
 
 	// Plain HARNESS_* names in the daemon environment must not satisfy the runner.
 	t.Setenv("HARNESS_PRODUCER_API_KEY", "legacy-producer")
