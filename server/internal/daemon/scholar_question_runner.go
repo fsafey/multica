@@ -126,15 +126,10 @@ const (
 	scholarQuestionSigningKeyEnv  = "MULTICA_SCHOLAR_QUESTION_HARNESS_INGEST_SIGNING_KEY"
 )
 
-// scholarQuestionProviderKey prefers the runner-only variable. The
-// ANTHROPIC_API_KEY fallback keeps a daemon started by an older launcher
-// working, but that key is also inherited by agent tasks: launchers should
-// export scholarQuestionProviderKeyEnv instead.
+// scholarQuestionProviderKey reads only the runner-only variable so all three
+// Scholar runner credentials fail closed unless exported under MULTICA_*.
 func scholarQuestionProviderKey() string {
-	if key := os.Getenv(scholarQuestionProviderKeyEnv); key != "" {
-		return key
-	}
-	return os.Getenv("ANTHROPIC_API_KEY")
+	return os.Getenv(scholarQuestionProviderKeyEnv)
 }
 
 func configureScholarQuestionRunner(cfg Config, logger *slog.Logger) *scholarQuestionRunner {
