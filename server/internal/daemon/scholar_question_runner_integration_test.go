@@ -258,7 +258,7 @@ func TestScholarQuestionQualifiedRunnerAnswersThroughPinnedPublicationAdapter(t 
 
 	t.Setenv("UV_CACHE_DIR", envOrDefault("MULTICA_TEST_SCHOLAR_UV_CACHE_DIR", filepath.Join(home, ".cache", "uv")))
 	t.Setenv("UV_PYTHON_INSTALL_DIR", envOrDefault("MULTICA_TEST_SCHOLAR_UV_PYTHON_DIR", filepath.Join(home, ".local", "share", "uv", "python")))
-	t.Setenv("ANTHROPIC_API_KEY", providerKey)
+	t.Setenv(scholarQuestionProviderKeyEnv, providerKey)
 	t.Setenv("ANTHROPIC_BASE_URL", provider.URL)
 	t.Setenv("HARNESS_PRODUCER_API_KEY", scholarKey)
 	t.Setenv("HARNESS_INGEST_SIGNING_KEY", signingKey)

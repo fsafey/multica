@@ -113,6 +113,25 @@ func scholarQuestionExec(cmd *exec.Cmd, maxBytes int) ([]byte, error) {
 	return output.buffer.Bytes(), nil
 }
 
+// scholarQuestionProviderKeyEnv carries the Claude API key for the Scholar
+// question runner only. It lives in the MULTICA_ namespace on purpose: mergeEnv
+// drops every inherited MULTICA_* variable from agent task environments, so the
+// runner's production key never reaches a task. A plain ANTHROPIC_API_KEY in
+// the daemon process is inherited by every task and outranks the Claude
+// subscription in `claude -p` wherever settings do not blank it.
+const scholarQuestionProviderKeyEnv = "MULTICA_SCHOLAR_QUESTION_ANTHROPIC_API_KEY"
+
+// scholarQuestionProviderKey prefers the runner-only variable. The
+// ANTHROPIC_API_KEY fallback keeps a daemon started by an older launcher
+// working, but that key is also inherited by agent tasks: launchers should
+// export scholarQuestionProviderKeyEnv instead.
+func scholarQuestionProviderKey() string {
+	if key := os.Getenv(scholarQuestionProviderKeyEnv); key != "" {
+		return key
+	}
+	return os.Getenv("ANTHROPIC_API_KEY")
+}
+
 func configureScholarQuestionRunner(cfg Config, logger *slog.Logger) *scholarQuestionRunner {
 	repo := os.Getenv("MULTICA_SCHOLAR_QUESTION_REPOSITORY")
 	pin := os.Getenv("MULTICA_SCHOLAR_QUESTION_ADAPTER_REVISION")
@@ -149,7 +168,7 @@ func newScholarQuestionRunner(cfg Config, repo, pin, digest string) (*scholarQue
 	if err != nil || !filepath.IsAbs(uvPath) {
 		return nil, errors.New("Publication adapter requires uv")
 	}
-	key, producer, signing := os.Getenv("ANTHROPIC_API_KEY"), os.Getenv("HARNESS_PRODUCER_API_KEY"), os.Getenv("HARNESS_INGEST_SIGNING_KEY")
+	key, producer, signing := scholarQuestionProviderKey(), os.Getenv("HARNESS_PRODUCER_API_KEY"), os.Getenv("HARNESS_INGEST_SIGNING_KEY")
 	if key == "" || producer == "" || signing == "" {
 		return nil, errors.New("requires existing Claude API and Scholar producer credentials")
 	}

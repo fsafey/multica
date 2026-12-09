@@ -136,3 +136,15 @@ func TestScholarQuestionSeatbeltCannotReadWriteOrExecuteOutsideScratch(t *testin
 		t.Fatalf("Seatbelt probe %v: %s", err, out)
 	}
 }
+
+func TestScholarQuestionProviderKeyPrefersRunnerOnlyVariable(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "inherited")
+	t.Setenv(scholarQuestionProviderKeyEnv, "")
+	if got := scholarQuestionProviderKey(); got != "inherited" {
+		t.Fatalf("fallback key = %q, want the inherited ANTHROPIC_API_KEY", got)
+	}
+	t.Setenv(scholarQuestionProviderKeyEnv, "runner-only")
+	if got := scholarQuestionProviderKey(); got != "runner-only" {
+		t.Fatalf("key = %q, want the runner-only variable to win", got)
+	}
+}
