@@ -113,13 +113,18 @@ func scholarQuestionExec(cmd *exec.Cmd, maxBytes int) ([]byte, error) {
 	return output.buffer.Bytes(), nil
 }
 
-// scholarQuestionProviderKeyEnv carries the Claude API key for the Scholar
-// question runner only. It lives in the MULTICA_ namespace on purpose: mergeEnv
-// drops every inherited MULTICA_* variable from agent task environments, so the
-// runner's production key never reaches a task. A plain ANTHROPIC_API_KEY in
-// the daemon process is inherited by every task and outranks the Claude
-// subscription in `claude -p` wherever settings do not blank it.
-const scholarQuestionProviderKeyEnv = "MULTICA_SCHOLAR_QUESTION_ANTHROPIC_API_KEY"
+// scholarQuestionProviderKeyEnv, scholarQuestionProducerKeyEnv, and
+// scholarQuestionSigningKeyEnv carry credentials for the Scholar question
+// runner only. They live in the MULTICA_ namespace on purpose: mergeEnv drops
+// every inherited MULTICA_* variable from agent task environments, so the
+// runner's production secrets never reach an agent task. brokerCommand hands
+// the harness keys to its own harness.py subprocess under the plain HARNESS_*
+// names.
+const (
+	scholarQuestionProviderKeyEnv = "MULTICA_SCHOLAR_QUESTION_ANTHROPIC_API_KEY"
+	scholarQuestionProducerKeyEnv = "MULTICA_SCHOLAR_QUESTION_HARNESS_PRODUCER_API_KEY"
+	scholarQuestionSigningKeyEnv  = "MULTICA_SCHOLAR_QUESTION_HARNESS_INGEST_SIGNING_KEY"
+)
 
 // scholarQuestionProviderKey prefers the runner-only variable. The
 // ANTHROPIC_API_KEY fallback keeps a daemon started by an older launcher
@@ -168,7 +173,7 @@ func newScholarQuestionRunner(cfg Config, repo, pin, digest string) (*scholarQue
 	if err != nil || !filepath.IsAbs(uvPath) {
 		return nil, errors.New("Publication adapter requires uv")
 	}
-	key, producer, signing := scholarQuestionProviderKey(), os.Getenv("HARNESS_PRODUCER_API_KEY"), os.Getenv("HARNESS_INGEST_SIGNING_KEY")
+	key, producer, signing := scholarQuestionProviderKey(), os.Getenv(scholarQuestionProducerKeyEnv), os.Getenv(scholarQuestionSigningKeyEnv)
 	if key == "" || producer == "" || signing == "" {
 		return nil, errors.New("requires existing Claude API and Scholar producer credentials")
 	}
