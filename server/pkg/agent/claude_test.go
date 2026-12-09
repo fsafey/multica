@@ -1321,3 +1321,37 @@ func TestBuildClaudeArgsManagedSkillSettingsWins(t *testing.T) {
 		t.Fatalf("unrelated custom arg was dropped: %v", args)
 	}
 }
+
+// The Scholar question runner's Claude key reaches the daemon through a
+// MULTICA_-namespaced variable, so a task child never carries it, and an
+// agent's own custom_env ANTHROPIC_API_KEY is the only key a task sees.
+func TestBuildEnvKeepsScholarRunnerKeyOutOfTasks(t *testing.T) {
+	t.Setenv("MULTICA_SCHOLAR_QUESTION_ANTHROPIC_API_KEY", "runner-secret")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	if err := os.Unsetenv("ANTHROPIC_API_KEY"); err != nil {
+		t.Fatal(err)
+	}
+
+	values := func(env []string, name string) []string {
+		var out []string
+		for _, entry := range env {
+			if key, value, _ := strings.Cut(entry, "="); key == name {
+				out = append(out, value)
+			}
+		}
+		return out
+	}
+
+	env := buildEnv(map[string]string{"FOO": "bar"})
+	if got := values(env, "ANTHROPIC_API_KEY"); len(got) != 0 {
+		t.Fatalf("task without custom_env carries ANTHROPIC_API_KEY %v", got)
+	}
+	if got := values(env, "MULTICA_SCHOLAR_QUESTION_ANTHROPIC_API_KEY"); len(got) != 0 {
+		t.Fatalf("task carries the runner-only key variable: %v", got)
+	}
+
+	env = buildEnv(map[string]string{"ANTHROPIC_API_KEY": "agent-key"})
+	if got := values(env, "ANTHROPIC_API_KEY"); len(got) != 1 || got[0] != "agent-key" {
+		t.Fatalf("custom_env ANTHROPIC_API_KEY did not reach the task alone: %v", got)
+	}
+}
