@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"maps"
 	"net"
@@ -47,6 +49,9 @@ func TestScholarQuestionOutputLimitAppliesToProcessStreams(t *testing.T) {
 func TestScholarQuestionProcessCredentialsAreSeparated(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "unrelated-github-key")
 	t.Setenv("HTTPS_PROXY", "http://unrelated-proxy")
+	t.Setenv(scholarQuestionProviderKeyEnv, "daemon-provider-secret")
+	t.Setenv(scholarQuestionProducerKeyEnv, "daemon-producer-secret")
+	t.Setenv(scholarQuestionSigningKeyEnv, "daemon-signing-secret")
 	runner := &scholarQuestionRunner{
 		uvPath: "/approved/uv", provider: "/approved/claude", providerKey: "real-provider-key",
 		producerKey: "scholar-machine-key", signingKey: "scholar-signing-key",
@@ -61,7 +66,10 @@ func TestScholarQuestionProcessCredentialsAreSeparated(t *testing.T) {
 		for _, entry := range cmd.Environ() {
 			name, value, _ := strings.Cut(entry, "=")
 			switch name {
-			case "GITHUB_TOKEN", "HTTPS_PROXY", "MULTICA_TOKEN", "HARNESS_PRODUCER_API_KEY", "HARNESS_INGEST_SIGNING_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL":
+			case "GITHUB_TOKEN", "HTTPS_PROXY", "MULTICA_TOKEN",
+				"HARNESS_PRODUCER_API_KEY", "HARNESS_INGEST_SIGNING_KEY",
+				"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL",
+				scholarQuestionProviderKeyEnv, scholarQuestionProducerKeyEnv, scholarQuestionSigningKeyEnv:
 				credentials[name] = value
 			}
 			if value == runner.providerKey {
@@ -146,5 +154,118 @@ func TestScholarQuestionProviderKeyPrefersRunnerOnlyVariable(t *testing.T) {
 	t.Setenv(scholarQuestionProviderKeyEnv, "runner-only")
 	if got := scholarQuestionProviderKey(); got != "runner-only" {
 		t.Fatalf("key = %q, want the runner-only variable to win", got)
+	}
+}
+
+func TestScholarQuestionHarnessKeysRequireMulticaNamespace(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS Scholar question runner fixture")
+	}
+	repo := t.TempDir()
+	runGit := func(args ...string) string {
+		cmd := exec.Command(scholarQuestionGit, append([]string{"-C", repo}, args...)...)
+		cmd.Env = []string{
+			"PATH=/usr/bin:/bin",
+			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-q")
+	toolsDir := filepath.Join(repo, "tools")
+	if err := os.MkdirAll(toolsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range scholarQuestionBrokerFiles {
+		if err := os.WriteFile(filepath.Join(toolsDir, file), []byte("# test\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit("add", "tools")
+	runGit("commit", "-q", "-m", "fixture")
+	pin := runGit("rev-parse", "HEAD")
+
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	executable, err = filepath.EvalSymlinks(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(raw)
+	digest := hex.EncodeToString(sum[:])
+
+	fakeBin := t.TempDir()
+	fakeUV := filepath.Join(fakeBin, "uv")
+	if err := os.WriteFile(fakeUV, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+":"+os.Getenv("PATH"))
+	t.Setenv(scholarQuestionProviderKeyEnv, "runner-claude-key")
+
+	cfg := Config{
+		ServerBaseURL: "http://127.0.0.1:8080",
+		Agents:        map[string]AgentEntry{"claude": {Path: executable}},
+	}
+
+	// Plain HARNESS_* names in the daemon environment must not satisfy the runner.
+	t.Setenv("HARNESS_PRODUCER_API_KEY", "legacy-producer")
+	t.Setenv("HARNESS_INGEST_SIGNING_KEY", "legacy-signing")
+	t.Setenv(scholarQuestionProducerKeyEnv, "")
+	t.Setenv(scholarQuestionSigningKeyEnv, "")
+	if _, err := newScholarQuestionRunner(cfg, repo, pin, digest); err == nil {
+		t.Fatal("runner accepted legacy HARNESS_* names instead of failing closed")
+	}
+
+	// Missing either MULTICA_SCHOLAR_QUESTION_HARNESS_* variable must fail closed.
+	t.Setenv(scholarQuestionProducerKeyEnv, "runner-producer")
+	t.Setenv(scholarQuestionSigningKeyEnv, "")
+	if _, err := newScholarQuestionRunner(cfg, repo, pin, digest); err == nil {
+		t.Fatal("runner fell back to legacy HARNESS_INGEST_SIGNING_KEY")
+	}
+	t.Setenv(scholarQuestionProducerKeyEnv, "")
+	t.Setenv(scholarQuestionSigningKeyEnv, "runner-signing")
+	if _, err := newScholarQuestionRunner(cfg, repo, pin, digest); err == nil {
+		t.Fatal("runner fell back to legacy HARNESS_PRODUCER_API_KEY")
+	}
+
+	// With both MULTICA_SCHOLAR_QUESTION_HARNESS_* variables set (and no plain
+	// HARNESS_* names), the runner initializes and passes plain HARNESS_* names
+	// to its broker subprocess.
+	t.Setenv("HARNESS_PRODUCER_API_KEY", "")
+	t.Setenv("HARNESS_INGEST_SIGNING_KEY", "")
+	t.Setenv(scholarQuestionProducerKeyEnv, "runner-producer")
+	t.Setenv(scholarQuestionSigningKeyEnv, "runner-signing")
+	runner, err := newScholarQuestionRunner(cfg, repo, pin, digest)
+	if err != nil {
+		t.Fatalf("newScholarQuestionRunner with MULTICA_SCHOLAR_QUESTION_HARNESS_* failed: %v", err)
+	}
+	if runner.producerKey != "runner-producer" || runner.signingKey != "runner-signing" {
+		t.Fatalf("runner loaded wrong keys: producer=%q signing=%q", runner.producerKey, runner.signingKey)
+	}
+	broker := runner.brokerCommand(context.Background(), t.TempDir(), "http://127.0.0.1:8080", Task{AuthToken: "mat_scoped"}, "context")
+	brokerEnv := make(map[string]string)
+	for _, entry := range broker.Environ() {
+		k, v, _ := strings.Cut(entry, "=")
+		brokerEnv[k] = v
+	}
+	if brokerEnv["HARNESS_PRODUCER_API_KEY"] != "runner-producer" || brokerEnv["HARNESS_INGEST_SIGNING_KEY"] != "runner-signing" {
+		t.Fatalf("broker did not receive plain HARNESS_* names: producer=%q signing=%q",
+			brokerEnv["HARNESS_PRODUCER_API_KEY"], brokerEnv["HARNESS_INGEST_SIGNING_KEY"])
+	}
+	if _, leaked := brokerEnv[scholarQuestionProducerKeyEnv]; leaked {
+		t.Fatalf("broker received %s", scholarQuestionProducerKeyEnv)
+	}
+	if _, leaked := brokerEnv[scholarQuestionSigningKeyEnv]; leaked {
+		t.Fatalf("broker received %s", scholarQuestionSigningKeyEnv)
 	}
 }

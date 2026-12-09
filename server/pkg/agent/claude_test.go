@@ -1355,3 +1355,42 @@ func TestBuildEnvKeepsScholarRunnerKeyOutOfTasks(t *testing.T) {
 		t.Fatalf("custom_env ANTHROPIC_API_KEY did not reach the task alone: %v", got)
 	}
 }
+
+// The Scholar question runner receives its Anthropic and harness keys through
+// MULTICA_SCHOLAR_QUESTION_* variables in the daemon environment. Agent task
+// environments built via buildEnv must inherit no HARNESS_* names and no
+// Anthropic key from the daemon.
+func TestBuildEnvKeepsScholarRunnerSecretsOutOfTaskEnv(t *testing.T) {
+	// Clear any ambient unprefixed variables so this test reflects the daemon
+	// environment after the launcher exports only MULTICA_SCHOLAR_QUESTION_*.
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if key == "ANTHROPIC_API_KEY" || strings.HasPrefix(strings.ToUpper(key), "HARNESS_") {
+			t.Setenv(key, "")
+			if err := os.Unsetenv(key); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	const (
+		providerSecret = "daemon-anthropic-secret"
+		producerSecret = "daemon-harness-producer-secret"
+		signingSecret  = "daemon-harness-signing-secret"
+	)
+	t.Setenv("MULTICA_SCHOLAR_QUESTION_ANTHROPIC_API_KEY", providerSecret)
+	t.Setenv("MULTICA_SCHOLAR_QUESTION_HARNESS_PRODUCER_API_KEY", producerSecret)
+	t.Setenv("MULTICA_SCHOLAR_QUESTION_HARNESS_INGEST_SIGNING_KEY", signingSecret)
+
+	env := buildEnv(map[string]string{"FOO": "bar"})
+	for _, entry := range env {
+		key, value, _ := strings.Cut(entry, "=")
+		upper := strings.ToUpper(key)
+		if upper == "ANTHROPIC_API_KEY" || strings.HasPrefix(upper, "HARNESS_") || strings.HasPrefix(upper, "MULTICA_SCHOLAR_QUESTION_") {
+			t.Fatalf("agent task environment inherited forbidden variable %q", key)
+		}
+		if value == providerSecret || value == producerSecret || value == signingSecret {
+			t.Fatalf("agent task environment inherited daemon secret under %q", key)
+		}
+	}
+}
